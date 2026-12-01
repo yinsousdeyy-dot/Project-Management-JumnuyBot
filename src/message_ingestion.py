@@ -9,6 +9,10 @@ The ingestor is the single gateway through which Telegram messages reach the
   replaying an update never creates a second row.
 * **Robustness** -- arbitrary/malformed Telegram payloads are rejected with
   ``None`` instead of raising, so a bad update can never crash the bot loop.
+
+Media messages (photos, documents, voice notes and so on) are stored with
+their Telegram file metadata and a short text label, so a caption-less photo
+still becomes searchable. Text-only messages keep their original shape.
 """
 
 from __future__ import annotations
@@ -19,7 +23,25 @@ from typing import Any
 from src.config import Database
 from src.models import Message
 
-__all__ = ["MessageIngestor"]
+__all__ = ["MessageIngestor", "MEDIA_LABELS"]
+
+#: Human-readable labels used when a media message has no caption.
+MEDIA_LABELS: dict[str, str] = {
+    "photo": "[photo]",
+    "video": "[video]",
+    "animation": "[animation]",
+    "audio": "[audio]",
+    "voice": "[voice]",
+    "video_note": "[video note]",
+    "sticker": "[sticker]",
+    "document": "[document]",
+}
+
+#: Media kinds that carry their own file name worth showing in the label.
+_NAMED_DOCUMENT_KINDS = frozenset({"document"})
+
+#: Maximum length of a stored file name, to keep rows small and safe.
+_FILE_NAME_LIMIT = 200
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -100,6 +122,148 @@ def _extract_chat_id(chat: Any) -> int | None:
     return _coerce_int(chat)
 
 
+def _coerce_text(value: Any, limit: int | None = None) -> str:
+    """Return ``value`` as trimmed text, optionally capped at ``limit`` chars."""
+
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if limit is not None and len(text) > limit:
+        return text[:limit]
+    return text
+
+
+def _coerce_size(value: Any) -> int:
+    """Return a non-negative byte count from a Telegram ``file_size`` value."""
+
+    size = _coerce_int(value)
+    if size is None or size < 0:
+        return 0
+    return size
+
+
+def normalize_media(media: Any) -> dict[str, Any] | None:
+    """Normalize a media mapping into the five stored media columns.
+
+    Unknown or junk values are dropped instead of rejected, so a partially
+    formed Telegram payload still stores whatever metadata is usable.
+
+    Args:
+        media: Mapping with any of ``media_type``, ``file_name``, ``file_id``,
+            ``mime_type`` and ``file_size``. Non-mappings yield ``None``.
+
+    Returns:
+        A dictionary with the five media keys, or ``None`` when the mapping
+        carries no usable identifier or type.
+    """
+
+    if not isinstance(media, dict):
+        return None
+    normalized = {
+        "media_type": _coerce_text(media.get("media_type")),
+        "file_name": _coerce_text(media.get("file_name"), _FILE_NAME_LIMIT),
+        "file_id": _coerce_text(media.get("file_id")),
+        "mime_type": _coerce_text(media.get("mime_type")),
+        "file_size": _coerce_size(media.get("file_size")),
+    }
+    if not (normalized["media_type"] or normalized["file_id"]):
+        return None
+    return normalized
+
+
+def media_label(media: dict[str, Any]) -> str:
+    """Return the placeholder text stored for a caption-less media message.
+
+    Documents include their file name when known, for example
+    ``"[document: handout.pdf]"``. Other kinds use a simple bracketed kind.
+
+    Args:
+        media: Normalized media mapping.
+
+    Returns:
+        Placeholder label text such as ``"[photo]"``.
+    """
+
+    kind = str(media.get("media_type") or "").strip().lower()
+    name = str(media.get("file_name") or "").strip()
+    if kind in _NAMED_DOCUMENT_KINDS and name:
+        return f"[document: {name}]"
+    if kind:
+        return MEDIA_LABELS.get(kind, f"[{kind}]")
+    return "[media]"
+
+
+def extract_media(message: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract media metadata from a raw Telegram message mapping.
+
+    Photos are lists of size variants, so the largest variant is used. The
+    other kinds are single objects. A caption-less sticker or voice note still
+    yields a usable file id.
+
+    Args:
+        message: Raw Telegram message dictionary.
+
+    Returns:
+        Normalized media mapping, or ``None`` when the message has no media.
+    """
+
+    if not isinstance(message, dict):
+        return None
+
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos:
+        best: dict[str, Any] = {}
+        best_area = -1
+        for candidate in photos:
+            if not isinstance(candidate, dict):
+                continue
+            width = _coerce_int(candidate.get("width")) or 0
+            height = _coerce_int(candidate.get("height")) or 0
+            area = width * height
+            if area >= best_area:
+                best, best_area = candidate, area
+        if best:
+            return normalize_media(
+                {
+                    "media_type": "photo",
+                    "file_name": "",
+                    "file_id": best.get("file_id"),
+                    "mime_type": "image/jpeg",
+                    "file_size": best.get("file_size"),
+                }
+            )
+
+    for kind in (
+        "document",
+        "video",
+        "animation",
+        "audio",
+        "voice",
+        "video_note",
+        "sticker",
+    ):
+        item = message.get(kind)
+        if not isinstance(item, dict):
+            continue
+        file_id = item.get("file_id")
+        if not _coerce_text(file_id):
+            # Stickers and video notes may only expose a thumbnail file id.
+            thumbnail = item.get("thumbnail")
+            if isinstance(thumbnail, dict):
+                file_id = thumbnail.get("file_id")
+        return normalize_media(
+            {
+                "media_type": kind,
+                "file_name": item.get("file_name"),
+                "file_id": file_id,
+                "mime_type": item.get("mime_type"),
+                "file_size": item.get("file_size"),
+            }
+        )
+
+    return None
+
+
 class MessageIngestor:
     """Validate, authorize and persist messages from Telegram (SCRUM-32).
 
@@ -123,16 +287,25 @@ class MessageIngestor:
         date: str,
         user_id: int = 0,
         sender_name: str = "",
+        media: dict[str, Any] | None = None,
+        require_authorization: bool = True,
     ) -> Message | None:
         """Store one message if its chat is authorized and it is not a duplicate.
 
         Args:
             chat_id: Telegram chat identifier; numeric strings are accepted.
             message_id: Per-chat Telegram message identifier.
-            text: Message body. Empty or whitespace-only text is rejected.
+            text: Message body. Empty text is accepted only when ``media`` is
+                present, in which case a bracketed label such as ``"[photo]"``
+                is stored instead.
             date: ISO-8601 timestamp, ``datetime``, or epoch seconds.
             user_id: Sender identifier; defaults to ``0`` when unknown.
             sender_name: Sender display name; empty when unknown.
+            media: Optional media metadata mapping with ``media_type``,
+                ``file_name``, ``file_id``, ``mime_type`` and ``file_size``.
+            require_authorization: When ``True`` (the default) the chat must
+                have granted consent. ``False`` is intended only for the
+                owner's private chat, where consent is implicit.
 
         Returns:
             The persisted :class:`~src.models.Message` on success, or ``None``
@@ -146,24 +319,33 @@ class MessageIngestor:
             return None
 
         # Privacy by default: unknown/revoked groups are never stored.
-        if not self.db.is_group_authorized(chat):
+        if require_authorization and not self.db.is_group_authorized(chat):
             return None
 
-        if not isinstance(text, str) or not text.strip():
-            return None
+        normalized_media = normalize_media(media)
+        body = text if isinstance(text, str) else ""
+        if not body.strip():
+            if normalized_media is None:
+                return None
+            # Media-only messages still need searchable text.
+            body = media_label(normalized_media)
 
         normalized_date = _normalize_date(date)
         if normalized_date is None:
             return None
 
         user = _coerce_int(user_id)
+        message_kwargs: dict[str, Any] = {}
+        if normalized_media is not None:
+            message_kwargs = dict(normalized_media)
         message = Message(
             chat_id=chat,
             message_id=mid,
-            text=text,
+            text=body,
             date=normalized_date,
             user_id=user if user is not None else 0,
             sender_name=sender_name if isinstance(sender_name, str) else "",
+            **message_kwargs,
         )
 
         if not self.db.add_message(message):
@@ -173,17 +355,22 @@ class MessageIngestor:
         self._invalidate_cache(chat)
         return message
 
-    def ingest_telegram_message(self, payload: dict[str, Any]) -> Message | None:
+    def ingest_telegram_message(
+        self, payload: dict[str, Any], require_authorization: bool = True
+    ) -> Message | None:
         """Parse a Telegram update or raw message dict and ingest it.
 
         Both ``{"message": {...}}`` updates and bare message dictionaries are
         accepted. Fields are normalized (chat ids to ``int``, dates to UTC
-        ISO-8601, ``caption`` as a text fallback) and delegated to
+        ISO-8601, ``caption`` as a text fallback, media metadata from photos,
+        documents, video, audio, voice notes and stickers) and delegated to
         :meth:`ingest`, which applies authorization and dedupe rules.
 
         Args:
             payload: Telegram update/message mapping. Anything malformed is
                 rejected without raising.
+            require_authorization: Forwarded to :meth:`ingest`. ``False`` is
+                for the owner's private chat only.
 
         Returns:
             The persisted message, or ``None`` for malformed/unauthorized/
@@ -222,6 +409,8 @@ class MessageIngestor:
                 message.get("date"),
                 user_id=user_id,
                 sender_name=sender_name,
+                media=extract_media(message) or normalize_media(message.get("media")),
+                require_authorization=require_authorization,
             )
         except Exception:
             # Defensive: Telegram has many update variants; ingestion must not

@@ -22,9 +22,17 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 from typing import TYPE_CHECKING, Any, Iterable
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    MessageEntity,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
@@ -34,6 +42,22 @@ from telegram.ext import (
     filters,
 )
 
+from src.personal_assistant import (
+    BTN_IMPORTANT,
+    BTN_SCHEDULE,
+    BTN_SEARCH,
+    BTN_SUMMARY,
+    BTN_URGENT,
+    MENU_BUTTONS,
+    PENDING_IMPORTANT,
+    PENDING_SCHEDULE,
+    PENDING_SEARCH,
+    PENDING_SUMMARY,
+    PENDING_URGENT,
+    is_menu_button,
+    pop_pending,
+    set_pending,
+)
 from src.source_references import message_link, render_sources
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
@@ -43,11 +67,14 @@ __all__ = [
     "CHAT_MESSAGE_LIMIT",
     "chunk_text",
     "is_addressed_to_bot",
+    "main_menu_keyboard",
     "on_approve",
     "on_error",
     "on_group_text",
     "on_my_chat_member",
+    "on_private_message",
     "register_handlers",
+    "reminder_tick",
 ]
 
 logger = logging.getLogger(__name__)
@@ -285,6 +312,85 @@ def _approve_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Build the persistent assistant keyboard shown in private chats.
+
+    The five buttons sit directly above the input field, which is what the
+    user sees in the reference screenshot. Button presses arrive as ordinary
+    text messages carrying the label, so :func:`on_private_message` matches
+    them with :func:`~src.personal_assistant.is_menu_button`.
+
+    Returns:
+        A two-column reply keyboard with all five assistant actions.
+    """
+
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_URGENT), KeyboardButton(BTN_IMPORTANT)],
+            [KeyboardButton(BTN_SEARCH), KeyboardButton(BTN_SUMMARY)],
+            [KeyboardButton(BTN_SCHEDULE)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Type a task, deadline or question...",
+    )
+
+
+def _menu_hint() -> str:
+    """Return the short hint listing the assistant buttons."""
+
+    return (
+        "Use the buttons above the input bar:\n"
+        + "\n".join(f"- {label}" for label in MENU_BUTTONS)
+    )
+
+
+def _message_media(message: Any) -> dict[str, Any] | None:
+    """Extract media metadata from a Telegram message for ingestion."""
+
+    try:
+        if getattr(message, "document", None) is not None:
+            document = message.document
+            return {
+                "media_type": "document",
+                "file_name": getattr(document, "file_name", "") or "",
+                "file_id": getattr(document, "file_id", "") or "",
+                "mime_type": getattr(document, "mime_type", "") or "",
+                "file_size": getattr(document, "file_size", 0) or 0,
+            }
+        photos = getattr(message, "photo", None)
+        if photos:
+            best = max(photos, key=lambda item: getattr(item, "file_size", 0) or 0)
+            return {
+                "media_type": "photo",
+                "file_name": "",
+                "file_id": getattr(best, "file_id", "") or "",
+                "mime_type": "image/jpeg",
+                "file_size": getattr(best, "file_size", 0) or 0,
+            }
+        for attribute, kind in (
+            ("video", "video"),
+            ("animation", "animation"),
+            ("audio", "audio"),
+            ("voice", "voice"),
+            ("video_note", "video_note"),
+            ("sticker", "sticker"),
+        ):
+            payload = getattr(message, attribute, None)
+            if payload is None:
+                continue
+            return {
+                "media_type": kind,
+                "file_name": getattr(payload, "file_name", "") or "",
+                "file_id": getattr(payload, "file_id", "") or "",
+                "mime_type": getattr(payload, "mime_type", "") or "",
+                "file_size": getattr(payload, "file_size", 0) or 0,
+            }
+    except Exception:  # noqa: BLE001 - media extraction is best effort
+        return None
+    return None
+
+
 def _excerpt(text: str, limit: int = HIT_EXCERPT_LIMIT) -> str:
     """Collapse whitespace in ``text`` and cap it at ``limit`` characters."""
 
@@ -340,6 +446,7 @@ def _ingest_payload(update: Update) -> dict[str, Any]:
                 "type": _chat_type(chat),
             },
             "from": sender_payload,
+            "media": _message_media(message),
         }
     }
 
@@ -465,7 +572,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if user_id is not None:
             username = (getattr(getattr(update, "effective_user", None), "username", "") or "")
             await services.call(services.db.upsert_user, user_id, username)
-        await _reply(context, chat_id, WELCOME_TEXT)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=WELCOME_TEXT,
+            reply_markup=main_menu_keyboard(),
+        )
         return
 
     # Route through the idempotent registration path so a group that was added
@@ -717,6 +828,343 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _reply(context, chat_id, text)
 
 
+# ---------------------------------------------------------------------------
+# Private-chat assistant (reply keyboard)
+# ---------------------------------------------------------------------------
+
+
+async def _send_assistant_reply(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, reply: str
+) -> None:
+    """Send an assistant reply, keeping the keyboard visible."""
+
+    for chunk in chunk_text(reply):
+        await context.bot.send_message(
+            chat_id=chat_id, text=chunk, reply_markup=main_menu_keyboard()
+        )
+
+
+async def _run_assistant(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    chat_id: int,
+    action: str,
+    text: str,
+) -> None:
+    """Run one assistant action in a worker thread and send the reply."""
+
+    services = _services(context)
+    assistant = services.assistant
+    if assistant is None:  # pragma: no cover - defensive wiring guard
+        await _reply(context, chat_id, _menu_hint())
+        return
+
+    result = await services.call(assistant.dispatch, user_id, action, text)
+    reply = str((result or {}).get("reply") or "")
+    if not reply:
+        reply = _menu_hint()
+    await _send_assistant_reply(context, chat_id, reply)
+
+
+async def _ingest_private_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> Any:
+    """Store the user's own private message and return the stored message."""
+
+    services = _services(context)
+    payload = _ingest_payload(update)
+    return await services.call(
+        services.ingestor.ingest_telegram_message,
+        payload,
+        require_authorization=False,
+    )
+
+
+def _split_button_text(text: str) -> tuple[str, str]:
+    """Split a menu label with an inline argument into ``(label, argument)``.
+
+    The keyboard sends the bare label, but a user may also type
+    ``⚡ Urgent submit the report tomorrow``. Splitting lets both work.
+    """
+
+    clean = " ".join((text or "").split())
+    for label in MENU_BUTTONS:
+        if clean == label:
+            return label, ""
+        if clean.lower().startswith(label.lower() + " "):
+            return label, clean[len(label) :].strip()
+    return "", clean
+
+
+#: Button label to pending-action key, keeping the handler flat and readable.
+_BUTTON_ACTIONS: dict[str, str] = {
+    BTN_URGENT: PENDING_URGENT,
+    BTN_IMPORTANT: PENDING_IMPORTANT,
+    BTN_SEARCH: PENDING_SEARCH,
+    BTN_SUMMARY: PENDING_SUMMARY,
+    BTN_SCHEDULE: PENDING_SCHEDULE,
+}
+
+#: Prompt shown after a button press that needs more detail.
+_BUTTON_PROMPTS: dict[str, str] = {
+    PENDING_URGENT: (
+        "Send the urgent task, ideally with a deadline, for example:\n"
+        "submit lab report tomorrow 5pm"
+    ),
+    PENDING_IMPORTANT: (
+        "Send the important task, ideally with a deadline, for example:\n"
+        "prepare slides for Friday 9am"
+    ),
+    PENDING_SEARCH: (
+        "What should I look for? Send keywords, a file name or a topic."
+    ),
+    PENDING_SUMMARY: "Send anything to get the recap, or just press the button.",
+    PENDING_SCHEDULE: (
+        "Send the task with a deadline, for example:\n"
+        "pay tuition 2026-12-10 09:00"
+    ),
+}
+
+
+async def on_private_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle every private text, caption and media message.
+
+    The flow is: ingest the message into the user's own archive, then route it
+    to the assistant. Buttons pressed from the keyboard arrive as plain text,
+    so a label either acts immediately (when it carries an inline argument) or
+    records a pending action and asks for the detail.
+    """
+
+    services = _services(context)
+    message = getattr(update, "effective_message", None)
+    if message is None:
+        message = getattr(update, "message", None)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+
+    stored = await _ingest_private_message(update, context)
+
+    text = getattr(message, "text", None)
+    if text is None:
+        text = getattr(message, "caption", None)
+    text = (text or "").strip()
+    has_media = _message_media(message) is not None
+
+    bot_data = getattr(context, "bot_data", None)
+    if bot_data is None:  # pragma: no cover - context always provides bot_data
+        bot_data = {}
+
+    label, argument = _split_button_text(text)
+    if label:
+        action = _BUTTON_ACTIONS[label]
+        if argument:
+            await _run_assistant(context, user_id, chat_id, action, argument)
+            return
+        if action == PENDING_SUMMARY:
+            # A recap needs no extra detail, so the button acts on its own.
+            await _run_assistant(context, user_id, chat_id, action, "")
+            return
+        set_pending(bot_data, user_id, action)
+        await _send_assistant_reply(context, chat_id, _BUTTON_PROMPTS[action])
+        return
+
+    pending = pop_pending(bot_data, user_id)
+    if pending:
+        if not text and not has_media:
+            await _send_assistant_reply(
+                context, chat_id, _BUTTON_PROMPTS.get(pending, _menu_hint())
+            )
+            return
+        await _run_assistant(context, user_id, chat_id, pending, text)
+        return
+
+    if not text and has_media:
+        kind = getattr(stored, "media_type", "") or "media"
+        await _send_assistant_reply(
+            context,
+            chat_id,
+            f"Saved this {kind} to your archive. Use 🔎 Search to find it later.",
+        )
+        return
+
+    if not text:
+        await _send_assistant_reply(context, chat_id, _menu_hint())
+        return
+
+    lowered = text.lower()
+    if text.endswith("?") or lowered.split()[0] in {
+        "ask",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "how",
+        "which",
+    }:
+        await _run_assistant(context, user_id, chat_id, PENDING_SEARCH, text)
+        return
+
+    if services.assistant is not None:
+        try:
+            has_deadline = await services.call(
+                services.assistant._parse_deadline, text, None
+            )
+        except Exception:  # noqa: BLE001 - routing must never fail a message
+            has_deadline = None
+        if has_deadline is not None:
+            await _run_assistant(context, user_id, chat_id, PENDING_SCHEDULE, text)
+            return
+
+    await _send_assistant_reply(context, chat_id, _menu_hint())
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show the assistant keyboard with a short usage hint."""
+
+    chat_id = _chat_id_of(update)
+    if chat_id is None:
+        return
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=_menu_hint(),
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def cmd_urgent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/urgent <task>``: triage the task and escalate if critical."""
+
+    await _assistant_command(update, context, PENDING_URGENT)
+
+
+async def cmd_important(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/important <task>``: store the task without escalation."""
+
+    await _assistant_command(update, context, PENDING_IMPORTANT)
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/search <query>``: find stored messages, photos and files."""
+
+    await _assistant_command(update, context, PENDING_SEARCH)
+
+
+async def cmd_recap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/recap``: summarize the recent window and open tasks."""
+
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+    services = _services(context)
+    if services.assistant is None:  # pragma: no cover - defensive wiring guard
+        await _reply(context, chat_id, _menu_hint())
+        return
+    result = await services.call(services.assistant.recap, user_id)
+    await _send_assistant_reply(
+        context, chat_id, str((result or {}).get("reply") or _menu_hint())
+    )
+
+
+async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/schedule <task with deadline>``."""
+
+    await _assistant_command(update, context, PENDING_SCHEDULE)
+
+
+async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/tasks``: list open tasks ordered by urgency."""
+
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+    services = _services(context)
+    if services.assistant is None:  # pragma: no cover - defensive wiring guard
+        await _reply(context, chat_id, _menu_hint())
+        return
+    result = await services.call(services.assistant.list_schedule, user_id)
+    await _send_assistant_reply(
+        context, chat_id, str((result or {}).get("reply") or _menu_hint())
+    )
+
+
+async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/done <id>``: mark one of the user's tasks as done."""
+
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+    args = " ".join(context.args or []).strip()
+    services = _services(context)
+    if services.assistant is None:  # pragma: no cover - defensive wiring guard
+        await _reply(context, chat_id, _menu_hint())
+        return
+    try:
+        task_id = int(args)
+    except (TypeError, ValueError):
+        await _reply(context, chat_id, "Usage: /done <task id>")
+        return
+    result = await services.call(services.assistant.complete_task, user_id, task_id)
+    await _send_assistant_reply(
+        context, chat_id, str((result or {}).get("reply") or _menu_hint())
+    )
+
+
+async def _assistant_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, action: str
+) -> None:
+    """Shared body for commands that forward ``context.args`` to the assistant."""
+
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+    text = " ".join(context.args or []).strip()
+    if not text:
+        await _send_assistant_reply(
+            context, chat_id, _BUTTON_PROMPTS.get(action, _menu_hint())
+        )
+        return
+    await _run_assistant(context, user_id, chat_id, action, text)
+
+
+async def reminder_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send every reminder that came due since the previous tick.
+
+    Registered as a repeating job when the application has a job queue. The
+    handler is safe to call directly: with no services or no due reminders it
+    simply does nothing.
+    """
+
+    services = getattr(context, "bot_data", {}).get("services")
+    if services is None or getattr(services, "assistant", None) is None:
+        return
+
+    try:
+        notifications = await services.call(services.assistant.tick)
+    except Exception:  # noqa: BLE001 - the loop must survive a bad tick
+        logger.exception("Reminder tick failed")
+        return
+
+    for notification in notifications or []:
+        chat_id = notification.get("chat_id")
+        text = str(notification.get("text") or "")
+        if not chat_id or not text:
+            continue
+        for chunk in chunk_text(text):
+            try:
+                await context.bot.send_message(chat_id=chat_id, text=chunk)
+            except Exception:  # pragma: no cover - the user may block the bot
+                logger.debug("Could not deliver a reminder to chat %s", chat_id)
+
+
 async def on_error(update: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log an update-processing failure and reply briefly, never re-raising.
 
@@ -752,10 +1200,31 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("authorize", cmd_authorize))
     app.add_handler(CommandHandler("revoke", cmd_revoke))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("urgent", cmd_urgent))
+    app.add_handler(CommandHandler("important", cmd_important))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("recap", cmd_recap))
+    app.add_handler(CommandHandler("schedule", cmd_schedule))
+    app.add_handler(CommandHandler("tasks", cmd_tasks))
+    app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
     app.add_handler(CallbackQueryHandler(on_approve, pattern=_APPROVE_PATTERN))
+
+    # Private chats carry the assistant keyboard, so they are routed before the
+    # group handler: a private message must never be treated as group chatter.
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE
+            & ~filters.COMMAND
+            & (filters.TEXT | filters.CaptionRegex(r".*") | filters.PHOTO
+               | filters.Document.ALL | filters.VIDEO | filters.AUDIO
+               | filters.VOICE),
+            on_private_message,
+        )
+    )
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND,
@@ -763,3 +1232,31 @@ def register_handlers(app: Any) -> None:
         )
     )
     app.add_error_handler(on_error)
+    _register_reminder_job(app)
+
+
+def _register_reminder_job(app: Any) -> None:
+    """Schedule the repeating reminder tick when a job queue is available.
+
+    ``python-telegram-bot`` only installs a :class:`JobQueue` when the
+    ``job-queue`` extra is installed. Tests and dependency-light deployments
+    have no queue, so a missing queue is a logged no-op rather than an error.
+    """
+
+    job_queue = None
+    with warnings.catch_warnings():
+        # PTB warns when the ``job-queue`` extra is absent. That is an expected
+        # deployment shape, so the warning is suppressed here and reported once
+        # through the log line below instead.
+        warnings.simplefilter("ignore")
+        job_queue = getattr(app, "job_queue", None)
+    if job_queue is None:
+        logger.info(
+            "No job queue available; reminders will not be delivered "
+            "automatically. Install python-telegram-bot[job-queue] to enable it."
+        )
+        return
+    try:
+        job_queue.run_repeating(reminder_tick, interval=60, first=10)
+    except Exception:  # noqa: BLE001 - a queue failure must not stop the bot
+        logger.exception("Could not schedule the reminder job")
