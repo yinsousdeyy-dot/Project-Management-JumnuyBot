@@ -35,6 +35,14 @@ class Settings:
     reminder_lead_minutes: int = 60
     admin_user_ids: tuple[int, ...] = ()
     bot_username: str = "jumnuybot"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+    owner_phone_number: str = ""
+    call_escalation_enabled: bool = True
+    call_rate_limit_per_hour: int = 3
+    critical_call_window_hours: int = 24
+    recap_hours: int = 24
 
 
 def _load_dotenv_if_available() -> None:
@@ -72,6 +80,25 @@ def _env_int(env: dict[str, str], key: str, default: int) -> int:
         return int(_env_text(env, key, str(default)))
     except (TypeError, ValueError):
         return default
+
+
+def _env_bool(env: dict[str, str], key: str, default: bool) -> bool:
+    """Read ``key`` from ``env`` as a flag.
+
+    Truthy values are ``1``, ``true``, ``yes`` and ``on`` (case-insensitive).
+    Falsy values are ``0``, ``false``, ``no`` and ``off``. Anything else,
+    including a missing or blank value, falls back to ``default``.
+    """
+
+    value = env.get(key)
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def _parse_admin_user_ids(value: str) -> tuple[int, ...]:
@@ -120,6 +147,14 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         reminder_lead_minutes=_env_int(source, "REMINDER_LEAD_MINUTES", 60),
         admin_user_ids=_parse_admin_user_ids(_env_text(source, "ADMIN_USER_IDS", "")),
         bot_username=_env_text(source, "BOT_USERNAME", "jumnuybot"),
+        twilio_account_sid=_env_text(source, "TWILIO_ACCOUNT_SID", ""),
+        twilio_auth_token=_env_text(source, "TWILIO_AUTH_TOKEN", ""),
+        twilio_from_number=_env_text(source, "TWILIO_FROM_NUMBER", ""),
+        owner_phone_number=_env_text(source, "OWNER_PHONE_NUMBER", ""),
+        call_escalation_enabled=_env_bool(source, "CALL_ESCALATION_ENABLED", True),
+        call_rate_limit_per_hour=_env_int(source, "CALL_RATE_LIMIT_PER_HOUR", 3),
+        critical_call_window_hours=_env_int(source, "CRITICAL_CALL_WINDOW_HOURS", 24),
+        recap_hours=_env_int(source, "RECAP_HOURS", 24),
     )
 
 
@@ -134,7 +169,8 @@ TABLE_SCHEMA: dict[str, str] = {
             username TEXT NOT NULL DEFAULT '',
             timezone TEXT NOT NULL DEFAULT 'UTC',
             alert_lead_minutes INTEGER NOT NULL DEFAULT 60,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            last_recap_at TEXT NOT NULL DEFAULT ''
         )
     """,
     "groups": """
@@ -155,6 +191,11 @@ TABLE_SCHEMA: dict[str, str] = {
             text TEXT NOT NULL DEFAULT '',
             date TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            media_type TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL DEFAULT '',
+            file_id TEXT NOT NULL DEFAULT '',
+            mime_type TEXT NOT NULL DEFAULT '',
+            file_size INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (chat_id, message_id)
         )
     """,
@@ -168,7 +209,13 @@ TABLE_SCHEMA: dict[str, str] = {
             owner_user_id INTEGER,
             status TEXT NOT NULL DEFAULT 'candidate',
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            priority TEXT NOT NULL DEFAULT 'normal',
+            urgency TEXT NOT NULL DEFAULT 'normal',
+            urgent INTEGER NOT NULL DEFAULT 0,
+            call_placed INTEGER NOT NULL DEFAULT 0,
+            last_call_at TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT ''
         )
     """,
     "reminders": """
@@ -204,8 +251,36 @@ _ASSIGNMENT_UPDATABLE: frozenset[str] = frozenset(
         "source_message_id",
         "owner_user_id",
         "status",
+        "priority",
+        "urgency",
+        "urgent",
+        "call_placed",
+        "last_call_at",
+        "notes",
     }
 )
+
+#: Columns added after the first schema release. ``initialize`` adds any that
+#: are missing, so databases created by an older build keep working without a
+#: new table and without losing data.
+_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "users": (("last_recap_at", "TEXT NOT NULL DEFAULT ''"),),
+    "messages": (
+        ("media_type", "TEXT NOT NULL DEFAULT ''"),
+        ("file_name", "TEXT NOT NULL DEFAULT ''"),
+        ("file_id", "TEXT NOT NULL DEFAULT ''"),
+        ("mime_type", "TEXT NOT NULL DEFAULT ''"),
+        ("file_size", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "assignments": (
+        ("priority", "TEXT NOT NULL DEFAULT 'normal'"),
+        ("urgency", "TEXT NOT NULL DEFAULT 'normal'"),
+        ("urgent", "INTEGER NOT NULL DEFAULT 0"),
+        ("call_placed", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_call_at", "TEXT NOT NULL DEFAULT ''"),
+        ("notes", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
 
 
 def _utc_now() -> str:
@@ -255,7 +330,35 @@ class Database:
 
         script = ";\n".join([*TABLE_SCHEMA.values(), *INDEXES]) + ";"
         self.connection.executescript(script)
+        for table in TABLE_SCHEMA:
+            self._ensure_columns(table)
         self.connection.commit()
+
+    def _ensure_columns(self, table: str) -> None:
+        """Add any columns missing from ``table`` (idempotent migration).
+
+        Older databases were created before media and urgency support existed.
+        ``PRAGMA table_info`` is compared against :data:`_COLUMN_MIGRATIONS` and
+        each missing column is added with ``ALTER TABLE``. Existing rows keep
+        their data and receive the column default.
+        """
+
+        migrations = _COLUMN_MIGRATIONS.get(table)
+        if not migrations:
+            return
+        existing = {
+            str(row["name"]) for row in self.query(f"PRAGMA table_info({table})")
+        }
+        for name, definition in migrations:
+            if name in existing:
+                continue
+            try:
+                self.connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                )
+            except sqlite3.OperationalError:
+                # A concurrent initializer may have added the column first.
+                continue
 
     def close(self) -> None:
         """Commit pending work and close the connection (idempotent)."""
@@ -372,8 +475,9 @@ class Database:
         cursor = self.execute(
             """
             INSERT OR IGNORE INTO messages
-                (chat_id, message_id, user_id, sender_name, text, date, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (chat_id, message_id, user_id, sender_name, text, date, created_at,
+                 media_type, file_name, file_id, mime_type, file_size)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 row["chat_id"],
@@ -383,6 +487,11 @@ class Database:
                 row["text"],
                 row["date"],
                 _utc_now(),
+                row.get("media_type", ""),
+                row.get("file_name", ""),
+                row.get("file_id", ""),
+                row.get("mime_type", ""),
+                row.get("file_size", 0),
             ),
         )
         return cursor.rowcount > 0
@@ -413,6 +522,47 @@ class Database:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY date ASC, message_id ASC"
+        return [Message.from_row(row) for row in self.query(sql, tuple(params))]
+
+    def list_messages_for_chats(
+        self,
+        chat_ids: Iterable[int],
+        since: str | None = None,
+        media_only: bool = False,
+    ) -> list[Message]:
+        """List messages from several chats, newest last.
+
+        Args:
+            chat_ids: Chat identifiers to include. An empty iterable yields ``[]``.
+            since: Optional ISO-8601 lower bound on the message date.
+            media_only: When ``True`` only messages carrying media are returned.
+
+        Returns:
+            Matching :class:`~src.models.Message` objects ordered by date then
+            message id, ascending.
+        """
+
+        ids: list[int] = []
+        for chat_id in chat_ids:
+            try:
+                ids.append(int(chat_id))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return []
+        placeholders = ", ".join("?" for _ in ids)
+        clauses = [f"chat_id IN ({placeholders})"]
+        params: list[Any] = list(ids)
+        if since is not None:
+            clauses.append("date >= ?")
+            params.append(since)
+        if media_only:
+            clauses.append("(media_type <> '' OR file_id <> '')")
+        sql = (
+            "SELECT * FROM messages WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY date ASC, message_id ASC"
+        )
         return [Message.from_row(row) for row in self.query(sql, tuple(params))]
 
     def delete_messages_for_chat(self, chat_id: int) -> int:
@@ -536,3 +686,141 @@ class Database:
             "ORDER BY remind_at ASC, id ASC",
             (user_id,),
         )
+
+    def mark_reminder_sent(self, reminder_id: int) -> bool:
+        """Flag one reminder as sent, returning whether a row changed."""
+
+        cursor = self.execute(
+            "UPDATE reminders SET sent = 1 WHERE id = ?", (reminder_id,)
+        )
+        return cursor.rowcount > 0
+
+    def list_due_reminders(
+        self, now_iso: str, user_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """List unsent reminders due at or before ``now_iso``.
+
+        Each row joins the owning assignment so the caller can render the task
+        title, due date and urgency without a second query. A missing
+        assignment yields an empty title rather than dropping the reminder.
+
+        Args:
+            now_iso: ISO-8601 cut-off timestamp, compared as text.
+            user_id: Optional owner filter.
+
+        Returns:
+            Reminder rows ordered by ``remind_at`` ascending. Any query failure
+            yields ``[]`` instead of raising.
+        """
+
+        try:
+            clauses = ["r.sent = 0", "r.remind_at <= ?"]
+            params: list[Any] = [now_iso]
+            if user_id is not None:
+                clauses.append("r.user_id = ?")
+                params.append(user_id)
+            sql = (
+                "SELECT r.id, r.assignment_id, r.user_id, r.remind_at, r.sent, "
+                "r.created_at, "
+                "COALESCE(a.title, '') AS title, "
+                "a.due_date AS due_date, "
+                "a.priority AS priority, "
+                "a.urgent AS urgent, "
+                "a.status AS status, "
+                "a.source_chat_id AS source_chat_id, "
+                "a.source_message_id AS source_message_id "
+                "FROM reminders AS r "
+                "LEFT JOIN assignments AS a ON a.id = r.assignment_id "
+                "WHERE " + " AND ".join(clauses) + " "
+                "ORDER BY r.remind_at ASC, r.id ASC"
+            )
+            return self.query(sql, tuple(params))
+        except (sqlite3.Error, RuntimeError):
+            # A closed connection or broken schema must not stop the reminder
+            # loop, so a failing read degrades to "nothing due".
+            return []
+
+    def list_tasks(
+        self,
+        user_id: int | None = None,
+        status: str | None = None,
+        include_done: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List assignments as tasks, most urgent first.
+
+        Ordering is ``urgent`` descending, then tasks with a due date before
+        those without, then the earliest due date, then id. Completed tasks are
+        hidden unless ``include_done`` is set.
+
+        Args:
+            user_id: Optional owner filter.
+            status: Optional exact status filter.
+            include_done: When ``True`` the ``done`` status is not excluded.
+
+        Returns:
+            Assignment rows matching the filters.
+        """
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("owner_user_id = ?")
+            params.append(user_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        elif not include_done:
+            clauses.append("status <> 'done'")
+        sql = "SELECT * FROM assignments"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += (
+            " ORDER BY urgent DESC, (due_date IS NULL) ASC, "
+            "due_date ASC, id ASC"
+        )
+        return self.query(sql, tuple(params))
+
+    def set_user_recap(self, user_id: int, iso: str) -> None:
+        """Record when a user last received a recap.
+
+        The user row is created when needed so the timestamp is never lost for
+        a user who has not been stored yet.
+        """
+
+        self.execute(
+            """
+            INSERT INTO users (user_id, username, timezone, alert_lead_minutes,
+                               created_at, last_recap_at)
+            VALUES (?, '', 'UTC', 60, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET last_recap_at = excluded.last_recap_at
+            """,
+            (user_id, _utc_now(), iso),
+        )
+
+    def count_recent_calls(self, user_id: int, since_iso: str) -> int:
+        """Count calls attempted for a user's tasks since ``since_iso``.
+
+        Args:
+            user_id: Owner whose assignments are inspected.
+            since_iso: ISO-8601 lower bound on ``last_call_at``.
+
+        Returns:
+            The number of tasks with a recorded call at or after ``since_iso``.
+        """
+
+        rows = self.query(
+            "SELECT COUNT(*) AS total FROM assignments "
+            "WHERE owner_user_id = ? AND last_call_at <> '' AND last_call_at >= ?",
+            (user_id, since_iso),
+        )
+        return int(rows[0]["total"]) if rows else 0
+
+    def record_call_attempt(self, assignment_id: int, iso: str) -> bool:
+        """Record a placed call on an assignment, returning whether it matched."""
+
+        cursor = self.execute(
+            "UPDATE assignments SET call_placed = 1, last_call_at = ?, "
+            "updated_at = ? WHERE id = ?",
+            (iso, _utc_now(), assignment_id),
+        )
+        return cursor.rowcount > 0

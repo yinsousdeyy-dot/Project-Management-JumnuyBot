@@ -336,3 +336,251 @@ def test_ingestion_invalidates_real_search_cache(db: Database) -> None:
     # The chat-scoped cache must be refreshed too (not served stale).
     after_scoped = search.search("deadline", chat_id=CHAT_ID)
     assert sorted(hit.message.message_id for hit in after_scoped) == [30, 31]
+
+
+# ---------------------------------------------------------------------------
+# Media ingestion (Phase 1)
+# ---------------------------------------------------------------------------
+
+
+def test_media_only_message_stores_label(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+
+    message = ingestor.ingest(
+        CHAT_ID,
+        50,
+        "",
+        ISO_DATE,
+        media={
+            "media_type": "photo",
+            "file_id": "photo-1",
+            "mime_type": "image/jpeg",
+            "file_size": 1024,
+        },
+    )
+
+    assert message is not None
+    assert message.text == "[photo]"
+    assert message.media_type == "photo"
+    assert message.file_id == "photo-1"
+    assert message.mime_type == "image/jpeg"
+    assert message.file_size == 1024
+    assert message.has_media is True
+
+    stored = db.get_message(CHAT_ID, 50)
+    assert stored == message
+
+
+def test_document_label_includes_file_name(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+
+    message = ingestor.ingest(
+        CHAT_ID,
+        51,
+        "   ",
+        ISO_DATE,
+        media={
+            "media_type": "document",
+            "file_name": "handout.pdf",
+            "file_id": "doc-1",
+            "mime_type": "application/pdf",
+        },
+    )
+
+    assert message is not None
+    assert message.text == "[document: handout.pdf]"
+    assert message.file_name == "handout.pdf"
+
+
+def test_captioned_media_keeps_caption_as_text(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+
+    message = ingestor.ingest(
+        CHAT_ID,
+        52,
+        "See the attached slides",
+        ISO_DATE,
+        media={"media_type": "document", "file_id": "doc-2", "file_name": "s.pdf"},
+    )
+
+    assert message is not None
+    assert message.text == "See the attached slides"
+    assert message.file_name == "s.pdf"
+
+
+def test_blank_text_without_media_still_rejected(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+
+    assert ingestor.ingest(CHAT_ID, 53, "", ISO_DATE, media=None) is None
+    assert ingestor.ingest(CHAT_ID, 53, "  ", ISO_DATE, media={}) is None
+    assert ingestor.ingest(CHAT_ID, 53, "", ISO_DATE, media={"file_size": 5}) is None
+    assert db.list_messages(CHAT_ID) == []
+
+
+def test_require_authorization_false_skips_consent(db: Database) -> None:
+    ingestor = MessageIngestor(db)
+
+    denied = ingestor.ingest(CHAT_ID, 54, "private note", ISO_DATE)
+    allowed = ingestor.ingest(
+        CHAT_ID, 54, "private note", ISO_DATE, require_authorization=False
+    )
+
+    assert denied is None
+    assert allowed is not None
+    assert allowed.text == "private note"
+    assert db.is_group_authorized(CHAT_ID) is False
+
+
+def test_telegram_photo_picks_largest_variant(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+    payload = {
+        "message": {
+            "chat": {"id": CHAT_ID},
+            "message_id": 60,
+            "date": ISO_DATE,
+            "photo": [
+                {"file_id": "small", "width": 90, "height": 90, "file_size": 100},
+                {"file_id": "large", "width": 1280, "height": 1280, "file_size": 9000},
+                {"file_id": "medium", "width": 320, "height": 320, "file_size": 800},
+            ],
+        }
+    }
+
+    message = ingestor.ingest_telegram_message(payload)
+
+    assert message is not None
+    assert message.text == "[photo]"
+    assert message.file_id == "large"
+    assert message.file_size == 9000
+    assert message.mime_type == "image/jpeg"
+
+
+def test_telegram_document_caption_is_preserved(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+    payload = {
+        "chat": {"id": CHAT_ID},
+        "message_id": 61,
+        "date": ISO_DATE,
+        "caption": "Reading list",
+        "document": {
+            "file_id": "doc-9",
+            "file_name": "reading.pdf",
+            "mime_type": "application/pdf",
+            "file_size": 2048,
+        },
+    }
+
+    message = ingestor.ingest_telegram_message(payload)
+
+    assert message is not None
+    assert message.text == "Reading list"
+    assert message.media_type == "document"
+    assert message.file_name == "reading.pdf"
+    assert message.file_size == 2048
+
+
+@pytest.mark.parametrize(
+    ("field", "expected_label"),
+    [
+        ("video", "[video]"),
+        ("animation", "[animation]"),
+        ("audio", "[audio]"),
+        ("voice", "[voice]"),
+        ("video_note", "[video note]"),
+        ("sticker", "[sticker]"),
+    ],
+)
+def test_telegram_media_kinds_are_labeled(
+    db: Database, field: str, expected_label: str
+) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+    payload = {
+        "chat": {"id": CHAT_ID},
+        "message_id": 70,
+        "date": ISO_DATE,
+        field: {"file_id": f"{field}-1", "file_size": 10},
+    }
+
+    message = ingestor.ingest_telegram_message(payload)
+
+    assert message is not None
+    assert message.text == expected_label
+    assert message.media_type == field
+    assert message.file_id == f"{field}-1"
+
+
+def test_telegram_sticker_uses_thumbnail_file_id(db: Database) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+    payload = {
+        "chat": {"id": CHAT_ID},
+        "message_id": 71,
+        "date": ISO_DATE,
+        "sticker": {"thumbnail": {"file_id": "thumb-1"}, "emoji": "x"},
+    }
+
+    message = ingestor.ingest_telegram_message(payload)
+
+    assert message is not None
+    assert message.file_id == "thumb-1"
+
+
+def test_telegram_payload_require_authorization_false(db: Database) -> None:
+    ingestor = MessageIngestor(db)
+    payload = {
+        "chat": {"id": CHAT_ID},
+        "message_id": 72,
+        "date": ISO_DATE,
+        "text": "note to self",
+    }
+
+    assert ingestor.ingest_telegram_message(payload) is None
+    message = ingestor.ingest_telegram_message(payload, require_authorization=False)
+
+    assert message is not None
+    assert message.text == "note to self"
+
+
+def test_media_message_is_searchable(db: Database) -> None:
+    from src.message_search import MessageSearch
+
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+    ingestor.ingest_telegram_message(
+        {
+            "chat": {"id": CHAT_ID},
+            "message_id": 80,
+            "date": ISO_DATE,
+            "document": {"file_id": "doc-x", "file_name": "exam-notes.pdf"},
+        }
+    )
+
+    hits = MessageSearch(db).search("exam")
+
+    assert [hit.message.message_id for hit in hits] == [80]
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"media_type": "photo"},
+        {"file_id": "only-id"},
+    ],
+)
+def test_media_with_partial_metadata_is_accepted(
+    db: Database, media: dict[str, Any]
+) -> None:
+    _authorize(db)
+    ingestor = MessageIngestor(db)
+
+    message = ingestor.ingest(CHAT_ID, 90, "", ISO_DATE, media=media)
+
+    assert message is not None
+    assert message.has_media is True

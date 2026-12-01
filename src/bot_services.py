@@ -28,10 +28,13 @@ from typing import Any
 
 from src.access_control import AccessController
 from src.announcement_summary import AnnouncementSummarizer
+from src.call_escalation import CallEscalator
 from src.config import Database, Settings, load_settings
 from src.group_connector import GroupConnector
 from src.message_ingestion import MessageIngestor
 from src.message_search import MessageSearch, TTLCache
+from src.personal_assistant import PersonalAssistant
+from src.urgency import UrgencyAnalyzer
 
 __all__ = ["BotServices", "build_services"]
 
@@ -50,6 +53,9 @@ class BotServices:
         summarizer: Announcement summarizer used by ``/today``.
         groups: Group consent connector used by add/authorize/revoke flows.
         access: Admin and group-privacy gatekeeper.
+        urgency: Urgency analyzer behind the urgent/important buttons.
+        calls: Phone-call escalator for critical tasks.
+        assistant: Private-chat decision logic for the reply keyboard.
         lock: Serializes blocking work submitted through :meth:`call`.
     """
 
@@ -61,6 +67,9 @@ class BotServices:
     summarizer: AnnouncementSummarizer
     groups: GroupConnector
     access: AccessController
+    urgency: UrgencyAnalyzer | None = None
+    calls: CallEscalator | None = None
+    assistant: PersonalAssistant | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -92,6 +101,8 @@ def build_services(
     *,
     db: Database | None = None,
     summarizer_client: Any | None = None,
+    urgency_client: Any | None = None,
+    call_transport: Any | None = None,
 ) -> BotServices:
     """Assemble :class:`BotServices` without requiring a token or network.
 
@@ -104,6 +115,10 @@ def build_services(
         summarizer_client: Optional pre-built AI client exposing
             ``complete(prompt) -> str``. Used by tests to stay offline; when
             omitted the summarizer decides based on ``settings.rayu_api_key``.
+        urgency_client: Optional AI client for the urgency analyzer. Tests
+            inject a fake so triage never reaches the network.
+        call_transport: Optional callable replacing the Twilio HTTP transport.
+            Tests inject a fake so no call is ever placed.
 
     Returns:
         A fully wired :class:`BotServices` instance. No Telegram or Rayu
@@ -121,6 +136,16 @@ def build_services(
     summarizer = AnnouncementSummarizer(resolved, database, summarizer_client)
     groups = GroupConnector(database, resolved)
     access = AccessController(resolved, database)
+    urgency = UrgencyAnalyzer(resolved, urgency_client)
+    calls = CallEscalator(resolved, call_transport)
+    assistant = PersonalAssistant(
+        resolved,
+        database,
+        ingestor,
+        search,
+        urgency,
+        calls,
+    )
 
     return BotServices(
         settings=resolved,
@@ -131,4 +156,7 @@ def build_services(
         summarizer=summarizer,
         groups=groups,
         access=access,
+        urgency=urgency,
+        calls=calls,
+        assistant=assistant,
     )
