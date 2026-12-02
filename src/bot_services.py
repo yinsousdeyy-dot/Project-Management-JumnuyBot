@@ -28,10 +28,12 @@ from typing import Any
 
 from src.access_control import AccessController
 from src.announcement_summary import AnnouncementSummarizer
+from src.assignment_manager import AssignmentManager, ReminderScheduler
 from src.config import Database, Settings, load_settings
 from src.group_connector import GroupConnector
 from src.message_ingestion import MessageIngestor
 from src.message_search import MessageSearch, TTLCache
+from src.study_assistant import StudyAssistant
 
 __all__ = ["BotServices", "build_services"]
 
@@ -61,6 +63,9 @@ class BotServices:
     summarizer: AnnouncementSummarizer
     groups: GroupConnector
     access: AccessController
+    reminders: ReminderScheduler | None = None
+    assignments: AssignmentManager | None = None
+    study: StudyAssistant | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -121,6 +126,9 @@ def build_services(
     summarizer = AnnouncementSummarizer(resolved, database, summarizer_client)
     groups = GroupConnector(database, resolved)
     access = AccessController(resolved, database)
+    reminders = ReminderScheduler(database, resolved)
+    assignments = AssignmentManager(database, resolved, scheduler=reminders)
+    study = StudyAssistant(database, resolved, client=summarizer_client)
 
     return BotServices(
         settings=resolved,
@@ -131,4 +139,7 @@ def build_services(
         summarizer=summarizer,
         groups=groups,
         access=access,
+        reminders=reminders,
+        assignments=assignments,
+        study=study,
     )

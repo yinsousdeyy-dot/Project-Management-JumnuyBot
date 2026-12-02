@@ -22,7 +22,7 @@ import logging
 from telegram import Update
 from telegram.ext import Application
 
-from src.bot_handlers import register_handlers
+from src.bot_handlers import check_reminders, register_handlers
 from src.bot_services import BotServices, build_services
 from src.config import Settings, load_settings
 
@@ -92,6 +92,8 @@ def build_application(
     )
     app.bot_data["services"] = resolved_services
     register_handlers(app)
+    if getattr(app, "job_queue", None) is not None:
+        app.job_queue.run_repeating(check_reminders, interval=60, first=10)
     return app
 
 
@@ -110,4 +112,9 @@ def run(settings: Settings | None = None) -> None:
 
     app = build_application(settings)
     logger.info("JumnuyBot polling started")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        services = app.bot_data.get("services")
+        if services is not None and getattr(services, "db", None) is not None:
+            services.db.close()

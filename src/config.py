@@ -536,3 +536,21 @@ class Database:
             "ORDER BY remind_at ASC, id ASC",
             (user_id,),
         )
+
+    def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
+        """Return unsent reminders whose ``remind_at`` is at or before ``now_iso``."""
+
+        return self.query(
+            "SELECT * FROM reminders WHERE sent = 0 AND remind_at <= ? "
+            "ORDER BY remind_at ASC, id ASC",
+            (now_iso,),
+        )
+
+    def mark_reminder_sent(self, reminder_id: int) -> bool:
+        """Mark a reminder as sent, returning whether a row was updated."""
+
+        cursor = self.execute(
+            "UPDATE reminders SET sent = 1 WHERE id = ? AND sent = 0",
+            (reminder_id,),
+        )
+        return cursor.rowcount > 0

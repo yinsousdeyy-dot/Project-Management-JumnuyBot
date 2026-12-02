@@ -40,7 +40,7 @@ for _group in _INTENT_GROUPS:
     for _token in _group:
         _TOKEN_SYNONYMS[_token] = _TOKEN_SYNONYMS.get(_token, frozenset()) | _group
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 

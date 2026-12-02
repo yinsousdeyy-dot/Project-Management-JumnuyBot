@@ -14,8 +14,9 @@ constructing :class:`AnnouncementSummarizer` with an empty API key.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -349,8 +350,20 @@ def _has_conflicting_dates(messages: Sequence[Message]) -> bool:
     return False
 
 
-def _parse_message_date(value: str) -> date | None:
-    """Parse an ISO-8601 message timestamp into its UTC calendar date."""
+def _resolve_tz(tz_name: str) -> tzinfo:
+    """Return a ``ZoneInfo`` for ``tz_name``, falling back to UTC."""
+
+    name = (tz_name or "").strip()
+    if not name or name.upper() == "UTC":
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone.utc
+
+
+def _parse_message_date(value: str, tz: tzinfo = timezone.utc) -> date | None:
+    """Parse an ISO-8601 message timestamp into its calendar date in ``tz``."""
 
     text = (value or "").strip()
     if not text:
@@ -362,7 +375,7 @@ def _parse_message_date(value: str) -> date | None:
     except (TypeError, ValueError):
         return None
     if parsed.tzinfo is not None:
-        return parsed.astimezone(timezone.utc).date()
+        return parsed.astimezone(tz).date()
     return parsed.date()
 
 
@@ -494,11 +507,12 @@ class AnnouncementSummarizer:
         if self.db is None:
             return self.summarize([], period_label=_DEFAULT_PERIOD)
 
-        today = datetime.now(timezone.utc).date()
+        tz = _resolve_tz(getattr(self.settings, "default_timezone", "UTC"))
+        today = datetime.now(tz).date()
         todays_messages = [
             message
             for message in self.db.list_messages(chat_id)
-            if _parse_message_date(message.date) == today
+            if _parse_message_date(message.date, tz=tz) == today
         ]
         return self.summarize(todays_messages, period_label=_DEFAULT_PERIOD)
 
