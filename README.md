@@ -94,6 +94,25 @@ the bot is `@mention`ed or addressed with `/ask`.
 | `ADMIN_USER_IDS` | empty | Comma-separated Telegram ids allowed to authorize groups |
 | `BOT_USERNAME` | `jumnuybot` | Bot username used in message links |
 
+## Web portal & Streamlit Community Cloud
+
+JumnuyBot also includes a clean multi-page Streamlit web portal (`streamlit_app.py`)
+wired directly to the `src/` modules for live interactive demos, student deadline
+productivity (F03), and the engineering roadmap.
+
+Run locally:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+Deploy on [Streamlit Community Cloud](https://share.streamlit.io/):
+
+1. Connect this GitHub repository and select branch `main`.
+2. Set **Main file path** to `streamlit_app.py`.
+3. Select **Python 3.11** or **3.12** under Advanced settings.
+4. *(Optional)* Add `RAYU_API_KEY` in **App settings → Secrets** to enable live Rayu AI summarization (without secrets, the app runs cleanly using deterministic extractive fallback).
+
 ## Tests
 
 Tests are offline and use in-memory SQLite databases only.
