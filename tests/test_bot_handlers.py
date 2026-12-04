@@ -749,7 +749,26 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
     for handler in app.handlers:
         if isinstance(handler, CommandHandler):
             commands.update(handler.commands)
-    assert commands == {"start", "help", "ask", "today", "authorize", "revoke"}
+    assert commands == {
+        "start",
+        "menu",
+        "help",
+        "ask",
+        "today",
+        "assignments",
+        "deadlines",
+        "confirm",
+        "done",
+        "remind",
+        "explain",
+        "quiz",
+        "flashcards",
+        "decisions",
+        "assign",
+        "mytasks",
+        "authorize",
+        "revoke",
+    }
 
     assert any(isinstance(h, ChatMemberHandler) for h in app.handlers)
     assert any(isinstance(h, CallbackQueryHandler) for h in app.handlers)

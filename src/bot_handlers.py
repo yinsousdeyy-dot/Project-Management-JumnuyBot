@@ -24,7 +24,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Iterable
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
@@ -40,6 +40,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
     from src.bot_services import BotServices
 
 __all__ = [
+    "BOT_COMMANDS",
     "CHAT_MESSAGE_LIMIT",
     "check_reminders",
     "chunk_text",
@@ -50,6 +51,8 @@ __all__ = [
     "cmd_done",
     "cmd_explain",
     "cmd_flashcards",
+    "cmd_help",
+    "cmd_menu",
     "cmd_mytasks",
     "cmd_quiz",
     "cmd_remind",
@@ -58,6 +61,7 @@ __all__ = [
     "on_document",
     "on_error",
     "on_group_text",
+    "on_menu",
     "on_my_chat_member",
     "register_handlers",
 ]
@@ -74,6 +78,30 @@ HIT_EXCERPT_LIMIT = 160
 _APPROVE_PATTERN = r"^approve:-?\d+$"
 #: Parsing variant with a capture group for the chat id.
 _APPROVE_PARSE_RE = re.compile(r"^approve:(-?\d+)$")
+
+#: Callback pattern for the interactive command menu button.
+_MENU_PATTERN = r"^menu:commands$"
+
+#: Telegram native command menu entries registered via ``set_my_commands``.
+BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("start", "Start the bot or request group consent"),
+    ("menu", "Open the commands menu button"),
+    ("help", "Show all available commands"),
+    ("ask", "Search class messages with cited links"),
+    ("today", "Summarize today's announcements"),
+    ("assignments", "List detected or confirmed deadlines"),
+    ("confirm", "Confirm a deadline & schedule reminder"),
+    ("done", "Mark an assignment as completed"),
+    ("remind", "Schedule or configure reminder lead time"),
+    ("explain", "Explain a concept from study notes"),
+    ("quiz", "Generate practice quiz questions"),
+    ("flashcards", "Create revision flashcards"),
+    ("decisions", "Summarize team meeting decisions"),
+    ("assign", "Assign a task to a team member"),
+    ("mytasks", "List tasks assigned to you"),
+    ("authorize", "Admin: authorize this group"),
+    ("revoke", "Admin: revoke group authorization"),
+)
 
 #: Statuses that mean the bot is now a (usable) member of the chat.
 _ADDED_STATUSES = frozenset({"member", "administrator"})
@@ -278,6 +306,14 @@ def _approve_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _menu_keyboard() -> InlineKeyboardMarkup:
+    """Build an inline button that reveals all bot commands when clicked."""
+
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📋 Show All Commands", callback_data="menu:commands")]]
+    )
+
+
 def _excerpt(text: str, limit: int = HIT_EXCERPT_LIMIT) -> str:
     """Collapse whitespace in ``text`` and cap it at ``limit`` characters."""
 
@@ -458,7 +494,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if user_id is not None:
             username = (getattr(getattr(update, "effective_user", None), "username", "") or "")
             await services.call(services.db.upsert_user, user_id, username)
-        await _reply(context, chat_id, WELCOME_TEXT)
+        await context.bot.send_message(
+            chat_id=chat_id, text=WELCOME_TEXT, reply_markup=_menu_keyboard()
+        )
         return
 
     # Route through the idempotent registration path so a group that was added
@@ -479,11 +517,49 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle ``/help`` with the command reference."""
+    """Handle ``/help`` with the command reference and menu button."""
 
     services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None:
+        return
     username = _bot_username(services)
-    await _reply(context, _chat_id_of(update), HELP_TEXT.format(username=username))
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=HELP_TEXT.format(username=username),
+        reply_markup=_menu_keyboard(),
+    )
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/menu``: show the interactive command menu button."""
+
+    chat_id = _chat_id_of(update)
+    if chat_id is None:
+        return
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text="Click the button below to view all JumnuyBot commands:",
+        reply_markup=_menu_keyboard(),
+    )
+
+
+async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the inline 'Show All Commands' button click."""
+
+    services = _services(context)
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    await query.answer()
+    username = _bot_username(services)
+    text = HELP_TEXT.format(username=username)
+    try:
+        await query.edit_message_text(text=text)
+    except Exception:
+        chat_id = _chat_id_of(query.message)
+        if chat_id is not None:
+            await _reply(context, chat_id, text)
 
 
 async def on_my_chat_member(
@@ -1043,6 +1119,7 @@ def register_handlers(app: Any) -> None:
     """Attach every command, callback, membership and group-text handler."""
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("ask", cmd_ask))
     app.add_handler(CommandHandler("today", cmd_today))
@@ -1062,6 +1139,7 @@ def register_handlers(app: Any) -> None:
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
     app.add_handler(CallbackQueryHandler(on_approve, pattern=_APPROVE_PATTERN))
+    app.add_handler(CallbackQueryHandler(on_menu, pattern=_MENU_PATTERN))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(
         MessageHandler(
