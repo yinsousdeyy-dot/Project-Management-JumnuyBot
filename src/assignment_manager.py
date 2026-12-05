@@ -20,6 +20,7 @@ from typing import Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.config import Database, Settings
+from src.deadline_parser import strip_deadline_phrase
 from src.models import Message
 
 __all__ = [
@@ -106,7 +107,7 @@ _MONTH_DAY_RE = re.compile(
     re.IGNORECASE,
 )
 _RELATIVE_DAY_RE = re.compile(
-    r"\b(today|tomorrow|next\s+(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|"
+    r"\b(today|tomorrow|(?:next\s+)?(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|"
     r"thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\b",
     re.IGNORECASE,
 )
@@ -259,7 +260,8 @@ def parse_due_date(
 
     Supports ISO dates (``2026-12-05``), ``DD/MM[/YYYY]``, month names
     (``Dec 5``, ``5 December 2026``), and relative phrases (``today``,
-    ``tomorrow``, ``next Friday``). An explicit time like ``17:00`` or
+    ``tomorrow``, ``Friday``, ``next Friday``). A bare weekday resolves to its
+    next occurrence strictly after the reference day. An explicit time like ``17:00`` or
     ``5:30 PM`` is honored; otherwise ``23:59`` in ``tz_name`` is assumed.
     """
 
@@ -774,3 +776,169 @@ class AssignmentManager:
         """List assignments, optionally filtered by chat and status."""
 
         return self.db.list_assignments(status=status, chat_id=chat_id)
+
+    def resync_from_message(
+        self, chat_id: int, message_id: int, new_text: str
+    ) -> dict[str, Any]:
+        """Re-derive an assignment after its source message was edited.
+
+        A Telegram edit rewrites the stored body but leaves the assignment
+        pinned to the retracted deadline, so a reminder could fire for a date
+        the lecturer already moved. This method re-parses ``new_text`` and keeps
+        the row honest, without ever turning an edit into a new task:
+
+        * ``candidate`` -- the row follows the edit. Title and due date are
+          re-derived; a body that no longer names a deadline deletes the row and
+          its reminders so a retracted deadline cannot nag. ``prompt`` is the
+          updated row only when the due date actually moved, which is what the
+          caller uses to decide whether to re-post the confirmation card.
+        * any other status (``confirmed``, ``done``, ``dismissed``) -- the row is
+          left untouched. ``notice`` carries one short sentence naming the old
+          and the new deadline, or saying the deadline is gone while the
+          reminder still stands, so the user decides via ``/remind`` or the
+          inline ✏️ Edit flow.
+        * no assignment sourced from ``(chat_id, message_id)`` -- ``action`` is
+          ``"none"`` and both ``prompt``/``notice`` are ``None``. An edit of an
+          unrelated message must stay silent.
+
+        Ownership and tenant rules are unchanged: the caller only reaches this
+        method after :meth:`~src.message_ingestion.MessageIngestor.apply_edit`
+        accepted the chat.
+
+        Args:
+            chat_id: Chat the edited message belongs to.
+            message_id: Per-chat Telegram identifier of the edited message.
+            new_text: The message body after the edit.
+
+        Returns:
+            ``{"action": str, "prompt": dict | None, "notice": str | None,
+            "old_due": str | None, "new_due": str | None}`` where ``action`` is
+            ``"updated"``, ``"deleted"``, ``"noticed"`` or ``"none"``.
+        """
+
+        result: dict[str, Any] = {
+            "action": "none",
+            "prompt": None,
+            "notice": None,
+            "old_due": None,
+            "new_due": None,
+        }
+
+        try:
+            rows = self.db.query(
+                "SELECT * FROM assignments "
+                "WHERE source_chat_id = ? AND source_message_id = ? "
+                "ORDER BY id ASC LIMIT 1",
+                (int(chat_id), int(message_id)),
+            )
+        except Exception:  # noqa: BLE001 - an edit must never break the loop
+            logger.exception("Could not look up the assignment for an edit")
+            return result
+        if not rows:
+            return result
+
+        row = rows[0]
+        assignment_id = int(row["id"])
+        old_due = row.get("due_date") or None
+        old_label = _format_due(old_due, self.settings.default_timezone)
+        result["old_due"] = old_due
+
+        parsed = _parse_edited_text(
+            new_text, self.settings.default_timezone
+        )
+        new_due = parsed[1] if parsed is not None else None
+        new_title = parsed[0] if parsed is not None else ""
+        result["new_due"] = new_due
+
+        if str(row.get("status") or "candidate") == "candidate":
+            if parsed is None:
+                try:
+                    self.db.delete_assignment_with_reminders(assignment_id)
+                except Exception:  # noqa: BLE001 - keep the dispatcher alive
+                    logger.exception(
+                        "Could not delete assignment #%s after its edit",
+                        assignment_id,
+                    )
+                    return result
+                result["action"] = "deleted"
+                return result
+
+            moved = new_due != old_due
+            try:
+                self.db.update_assignment(
+                    assignment_id, title=new_title, due_date=new_due
+                )
+                if moved:
+                    # A reminder for the retracted date must never fire; a
+                    # candidate is unconfirmed, so nothing is rescheduled here
+                    # -- confirmation still owns that step.
+                    self._cancel_reminders(assignment_id)
+            except Exception:  # noqa: BLE001 - the row is already consistent
+                logger.exception(
+                    "Could not re-sync assignment #%s after its edit", assignment_id
+                )
+            updated = self.db.get_assignment(assignment_id)
+            result["action"] = "updated"
+            result["prompt"] = updated if moved else None
+            return result
+
+        # A confirmed (or finished) task is never rewritten silently.
+        new_label = _format_due(new_due, self.settings.default_timezone)
+        if new_due is None:
+            if old_due is None:
+                return result
+            result["notice"] = (
+                "That message no longer mentions a deadline. "
+                f"The reminder is still set for {old_label} "
+                f"(assignment #{assignment_id})."
+            )
+        else:
+            if new_due == old_due:
+                return result
+            result["notice"] = (
+                f"The deadline in that message changed from {old_label} "
+                f"to {new_label}. Reply /remind {assignment_id} to move the "
+                f"reminder, or use \u270f\ufe0f Edit on the card for "
+                f"assignment #{assignment_id}."
+            )
+        result["action"] = "noticed"
+        return result
+
+
+def _format_due(due_date: Any, tz_name: str) -> str:
+    """Render a stored UTC due date for a human, in ``tz_name``."""
+
+    moment = _parse_iso_moment(str(due_date or ""), fallback_tz=_resolve_tz(tz_name))
+    if moment is None:
+        return str(due_date or "no date")
+    return moment.astimezone(_resolve_tz(tz_name)).strftime("%d %b %Y %H:%M")
+
+
+def _parse_edited_text(text: str, tz_name: str) -> tuple[str, str] | None:
+    """Return ``(title, due_iso)`` for ``text``, or ``None`` without a deadline.
+
+    Detection reuses :func:`detect_candidate_deadlines` so an edit is judged by
+    exactly the same rules as the original message; only the title is rebuilt
+    with :func:`~src.deadline_parser.strip_deadline_phrase` so a re-synced row
+    does not carry the raw date phrase that the edit just changed.
+    """
+
+    body = " ".join(str(text or "").split())
+    if not body:
+        return None
+    probe = Message(
+        chat_id=0,
+        message_id=0,
+        text=body,
+        date=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    candidates = detect_candidate_deadlines(probe, tz_name=tz_name)
+    if not candidates:
+        return None
+    due_iso = candidates[0].due_date
+    try:
+        cleaned = strip_deadline_phrase(body, tz=tz_name)
+    except Exception:  # noqa: BLE001 - fall back to the detected title
+        cleaned = ""
+    title = _clean_title(cleaned) if cleaned.strip() else candidates[0].title
+    return title or candidates[0].title, due_iso

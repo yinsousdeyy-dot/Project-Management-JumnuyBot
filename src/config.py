@@ -823,6 +823,25 @@ class Database:
         cursor = self.execute("DELETE FROM assignments WHERE id = ?", (id,))
         return cursor.rowcount > 0
 
+    def delete_assignment_with_reminders(self, id: int) -> bool:
+        """Delete an assignment together with every reminder pointing at it.
+
+        A retracted deadline must stop nagging, so the reminder rows go first:
+        an orphaned reminder would still be picked up by
+        :meth:`list_due_reminders` with an empty title. Both statements run on
+        the shared connection, which commits per :meth:`execute`.
+
+        Args:
+            id: Assignment to remove.
+
+        Returns:
+            ``True`` when the assignment row existed and was deleted.
+        """
+
+        self.execute("DELETE FROM reminders WHERE assignment_id = ?", (int(id),))
+        cursor = self.execute("DELETE FROM assignments WHERE id = ?", (int(id),))
+        return cursor.rowcount > 0
+
     # -- reminders ---------------------------------------------------------
 
     def add_reminder(

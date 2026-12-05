@@ -1296,11 +1296,21 @@ async def on_edited_message(
     """Sync a Telegram message edit onto the stored archive.
 
     Registered with ``filters.UpdateType.EDITED_MESSAGE`` immediately before
-    the private handler, so an edit is never mistaken for a new message. The
-    handler is deliberately silent: editing a message is not a question, so no
-    reply is sent. Unauthorized groups are a no-op because
+    the private handler, so an edit is never mistaken for a new message. Once
+    the body is rewritten, the assignment created from that message is
+    re-synced so a moved deadline cannot keep its old reminder:
+
+    * a ``candidate`` follows the edit silently, and its confirmation card is
+      re-sent (through the same :func:`_deadline_prompt` builder used on first
+      detection) only when the due date actually moved;
+    * a retracted deadline deletes the candidate and its reminders;
+    * a confirmed task is never rewritten here -- the group gets one short
+      notice pointing at ``/remind`` and the ✏️ Edit button;
+    * an edit of any other message sends nothing and creates nothing.
+
+    Unauthorized groups are a no-op because
     :meth:`~src.message_ingestion.MessageIngestor.apply_edit` refuses them
-    without touching storage.
+    without touching storage, and the re-sync only runs after ``changed=True``.
     """
 
     services = _services(context)
@@ -1308,9 +1318,53 @@ async def on_edited_message(
         return
     payload = _ingest_payload(update)
     try:
-        await services.call(services.ingestor.apply_edit, payload)
+        result = await services.call(services.ingestor.apply_edit, payload)
     except Exception:  # noqa: BLE001 - an edit must never break the update loop
         logger.exception("Could not sync an edited message")
+        return
+    if not isinstance(result, dict) or not result.get("changed"):
+        return
+
+    chat_id = _chat_id_of(update)
+    message_id = getattr(getattr(update, "edited_message", None), "message_id", None)
+    manager = getattr(services, "assignments", None)
+    if chat_id is None or not isinstance(message_id, int) or manager is None:
+        return
+
+    try:
+        stored = await services.call(services.db.get_message, chat_id, message_id)
+        outcome = await services.call(
+            manager.resync_from_message,
+            chat_id,
+            message_id,
+            getattr(stored, "text", "") or "",
+        )
+    except Exception:  # noqa: BLE001 - the archive is already consistent
+        logger.exception("Could not re-sync the assignment after an edit")
+        return
+    if not isinstance(outcome, dict):
+        return
+
+    tz_name = getattr(services.settings, "default_timezone", "UTC") or "UTC"
+    prompt = outcome.get("prompt")
+    if isinstance(prompt, dict):
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=_deadline_prompt(prompt, tz_name),
+                parse_mode="HTML",
+                reply_markup=_deadline_keyboard(int(prompt["id"])),
+            )
+        except Exception:  # pragma: no cover - a prompt is best effort
+            logger.debug("Could not re-send the deadline prompt after an edit")
+        return
+
+    notice = outcome.get("notice")
+    if isinstance(notice, str) and notice:
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=notice)
+        except Exception:  # pragma: no cover - a notice is best effort
+            logger.debug("Could not send the deadline-change notice")
 
 
 async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2157,6 +2211,27 @@ async def cmd_mytasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await _reply(context, chat_id, body)
 
 
+async def _refuse_unless_private(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int
+) -> bool:
+    """Reply a private-chat-only notice and return True for shared chats.
+
+    Phone opt-in commands carry a number and a one-time code, so they must
+    never run in a group where the whole chat would read (and retain) them.
+    Missing chat metadata is treated as *not* private (fail closed).
+    """
+
+    if _chat_type(getattr(update, "effective_chat", None)) == "private":
+        return False
+    await _reply(
+        context,
+        chat_id,
+        "That command only works in a private chat with me \u2014 "
+        "tap my name and send it there.",
+    )
+    return True
+
+
 async def cmd_callme(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle ``/callme <phone>``: store a number and send a verify code."""
 
@@ -2164,6 +2239,8 @@ async def cmd_callme(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     chat_id = _chat_id_of(update)
     user_id = _sender_id(update)
     if chat_id is None or user_id is None:
+        return
+    if await _refuse_unless_private(update, context, chat_id):
         return
 
     phone_text = " ".join(context.args or []).strip()
@@ -2190,6 +2267,8 @@ async def cmd_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     user_id = _sender_id(update)
     if chat_id is None or user_id is None:
         return
+    if await _refuse_unless_private(update, context, chat_id):
+        return
 
     code = " ".join(context.args or []).strip()
     if not code:
@@ -2207,6 +2286,8 @@ async def cmd_stopcalls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = _chat_id_of(update)
     user_id = _sender_id(update)
     if chat_id is None or user_id is None:
+        return
+    if await _refuse_unless_private(update, context, chat_id):
         return
 
     result = await services.call(handle_stopcalls, user_id, services.db)
@@ -2270,9 +2351,11 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("decisions", cmd_decisions))
     app.add_handler(CommandHandler("assign", cmd_assign))
     app.add_handler(CommandHandler("mytasks", cmd_mytasks))
-    app.add_handler(CommandHandler("callme", cmd_callme))
-    app.add_handler(CommandHandler("verify", cmd_verify))
-    app.add_handler(CommandHandler("stopcalls", cmd_stopcalls))
+    app.add_handler(CommandHandler("callme", cmd_callme, filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("verify", cmd_verify, filters.ChatType.PRIVATE))
+    app.add_handler(
+        CommandHandler("stopcalls", cmd_stopcalls, filters.ChatType.PRIVATE)
+    )
     app.add_handler(CommandHandler("pricing", cmd_pricing))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(
