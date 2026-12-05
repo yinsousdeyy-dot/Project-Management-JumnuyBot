@@ -5,3 +5,5 @@ pytest>=8.3.0
 # Long-polling entrypoint (python -m src.main_bot).
 python-telegram-bot[job-queue]==22.5
 streamlit>=1.57.0
+# Dataframes for the Streamlit portal pages (app_pages/)
+pandas>=2.0.0
