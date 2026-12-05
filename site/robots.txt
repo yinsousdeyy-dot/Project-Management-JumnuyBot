@@ -1,0 +1,5 @@
+# Placeholder domain: replace https://jumnuybot.example with your real domain before deploy.
+User-agent: *
+Allow: /
+
+Sitemap: https://jumnuybot.example/sitemap.xml

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>User guide — JumnuyBot</title>
+  <meta name="description" content="Every JumnuyBot command with a Khmer and English example: add, authorize, /ask, /today, /urgent, /schedule, /callme and /verify, /purge, and follow-up memory.">
+  <meta property="og:title" content="User guide — JumnuyBot">
+  <meta property="og:description" content="Every JumnuyBot command with a Khmer and English example: add, authorize, /ask, /today, /urgent, /schedule, /callme and /verify, /purge, and follow-up memory.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="docs.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" aria-current="page" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap wrap-narrow">
+    <div class="page-head">
+      <span class="eyebrow" data-i18n="nav.docs">Docs</span>
+      <h1 data-i18n="docs.h1">User guide</h1>
+      <p class="lead" data-i18n="docs.lead">Everything the bot can do, with one-line examples in English and Khmer. Commands work in a group the bot is authorized in, or in a private chat with the bot.</p>
+    </div>
+
+    <div class="prose">
+      <h2 data-i18n="docs.add.title">Add the bot</h2>
+      <p data-i18n="docs.add.body">Add @jumnuybot to your class group from the member list. It joins silently and waits for an admin.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.add.en">Add @jumnuybot to your class group.</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.add.km">បន្ថែម @jumnuybot ទៅក្រុមថ្នាក់របស់អ្នក។</span></div>
+      </div>
+
+      <h2 data-i18n="docs.authorize.title">Authorize the group</h2>
+      <p data-i18n="docs.authorize.body">A group admin taps Approve on the bot's card or sends /authorize. This is the consent step; nothing is read before it.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.authorize.en">/authorize</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.authorize.km">អ្នកគ្រប់គ្រងផ្ញើ /authorize ដើម្បីអនុញ្ញាតក្រុម។</span></div>
+      </div>
+
+      <h2 data-i18n="docs.ask.title">Ask a question</h2>
+      <p data-i18n="docs.ask.body">Ask in Khmer or English. The answer cites the sender, the time and a t.me link. Conflicting sources are shown as a conflict, not smoothed over.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.ask.en">/ask when is the lab report due?</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.ask.km">/ask តើរបាយការណ៍ពិសោធន៍ត្រូវដាក់ថ្ងៃណា?</span></div>
+      </div>
+
+      <h2 data-i18n="docs.today.title">Get today's recap</h2>
+      <p data-i18n="docs.today.body">Summarise the day, week or month. Add a period to look further back.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.today.en">/today or /today 3 days</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.today.km">/today ឬ /today ៣ ថ្ងៃ</span></div>
+      </div>
+
+      <h2 data-i18n="docs.urgent.title">Triage an urgent task</h2>
+      <p data-i18n="docs.urgent.body">The urgency analyzer scores the deadline and the wording, then labels the task critical, high, normal or low. Critical tasks can trigger a call.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.urgent.en">/urgent finish lab 4 by tomorrow 5pm</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.urgent.km">/urgent បញ្ចប់មន្ទីរពិសោធន៍ ៤ មុនថ្ងៃស្អែក ម៉ោង ៥ ល្ងាច</span></div>
+      </div>
+
+      <h2 data-i18n="docs.schedule.title">Schedule a task</h2>
+      <p data-i18n="docs.schedule.body">Create a task and its reminders in one line. Dates can be written in English or Khmer.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.schedule.en">/schedule lab report Friday 5pm</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.schedule.km">/schedule របាយការណ៍ពិសោធន៍ ថ្ងៃសុក្រ ម៉ោង ៥ ល្ងាច</span></div>
+      </div>
+
+      <h2 data-i18n="docs.callme.title">Opt in to calls</h2>
+      <p data-i18n="docs.callme.body">Store a number in E.164 format, then confirm the one-time code. Calls are per user, never for a whole group.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.callme.en">/callme +85512345678 then /verify 123456</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.callme.km">/callme +85512345678 បន្ទាប់មក /verify ១២៣៤៥៦</span></div>
+      </div>
+      <p class="small muted" data-i18n="docs.callme.note">Remove the number at any time with /stopcalls.</p>
+
+      <h2 data-i18n="docs.purge.title">Delete stored data</h2>
+      <p data-i18n="docs.purge.body">In a group, an admin purges messages older than the retention window. In a private chat, /purge deletes your own archive after a confirmation tap.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.purge.en">/purge, then tap Delete everything</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.purge.km">/purge បន្ទាប់មកចុច លុបទាំងអស់</span></div>
+      </div>
+
+      <h2 data-i18n="docs.followup.title">Follow-up memory</h2>
+      <p data-i18n="docs.followup.body">Forward a message or write a sentence in the private chat. The bot tracks it until you press Replied, snooze or dismiss. It never claims to know whether someone read your message.</p>
+      <div class="example-pair">
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_en">EN</span><span class="ex-en" data-i18n="docs.followup.en">remind me to reply to @dara about the lab report by Friday</span></div>
+        <div class="ex-line"><span class="ex-tag" data-i18n="docs.example_km">KM</span><span class="ex-km" data-i18n="docs.followup.km">រំលឹកខ្ញុំឲ្យឆ្លើយតបទៅ @dara អំពីរបាយការណ៍ពិសោធន៍ មុនថ្ងៃសុក្រ</span></div>
+      </div>
+
+      <h2 data-i18n="docs.more.title">Also available</h2>
+      <p data-i18n="docs.more.body">/week, /month, /assignments, /confirm, /done, /remind, /explain, /quiz, /flashcards, /decisions, /assign, /mytasks, /stopcalls and /revoke. Send /help in the bot for the current list.</p>
+
+      <h2 data-i18n="docs.habits.title">Three habits that help</h2>
+      <ul>
+        <li data-i18n="docs.habits.1">Ask with a course code or a date — the search gets sharper.</li>
+        <li data-i18n="docs.habits.2">Confirm a detected deadline with /confirm so its reminder is exact.</li>
+        <li data-i18n="docs.habits.3">Revoke groups you no longer use. Consent should not outlive the class.</li>
+      </ul>
+
+      <div class="note-box">
+        <h2 data-i18n="docs.help.title">Stuck?</h2>
+        <p data-i18n="docs.help.body">Send /help in the bot, or check the status page before reporting a problem.</p>
+        <div class="btn-row">
+          <a class="btn btn-secondary btn-sm" href="status.html" data-i18n="nav.status">Status</a>
+          <a class="btn btn-telegram btn-sm" data-tg-link="plain" data-i18n="cta.talk">Message @jumnuybot</a>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="footer.contact">Questions? Message @jumnuybot on Telegram.</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

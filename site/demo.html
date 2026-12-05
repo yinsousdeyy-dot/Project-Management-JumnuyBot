@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demo — six moments with JumnuyBot</title>
+  <meta name="description" content="A scripted six-step Telegram simulation: adding the bot, consent, a cited answer, a deadline conflict, a critical phone call and a daily recap.">
+  <meta property="og:title" content="Demo — six moments with JumnuyBot">
+  <meta property="og:description" content="A scripted six-step Telegram simulation: adding the bot, consent, a cited answer, a deadline conflict, a critical phone call and a daily recap.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="demo.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body class="demo-page">
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" aria-current="page" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <div class="page-head">
+      <span class="eyebrow" data-i18n="nav.demo">Demo</span>
+      <h1 data-i18n="demo.h1">Six moments with JumnuyBot</h1>
+      <p class="lead" data-i18n="demo.lead">A scripted tour of the real flows. Nothing here is live: the group, the people and the messages are simulated.</p>
+    </div>
+
+    <p class="demo-banner" role="note">
+      <span aria-hidden="true">⚠</span>
+      <span data-i18n="demo.disclaimer">Demo — simulated data. No messages were read to produce this page.</span>
+    </p>
+
+    <div class="demo-layout">
+      <section class="demo-stage" aria-label="Telegram simulation" data-i18n-attr="aria-label" data-i18n="demo.chat_aria">
+        <div class="chat-top">
+          <span class="chat-avatar" aria-hidden="true">Y2</span>
+          <span>
+            <span class="chat-title" data-i18n="demo.group">Year 2 CS — Section B</span>
+            <span class="chat-subtitle" data-i18n="demo.group.sub">84 members · simulated</span>
+          </span>
+        </div>
+
+        <div class="demo-chat" id="demo-chat" role="log" aria-live="polite" aria-atomic="false">
+          <noscript>
+            <p class="bubble system" data-i18n="demo.needs_js">This demo needs JavaScript. In the real bot, just message @jumnuybot in Telegram.</p>
+          </noscript>
+        </div>
+      </section>
+
+      <aside class="demo-side">
+        <div class="demo-caption">
+          <span class="step-count" id="demo-step-count">Step 1 of 6</span>
+          <h2 id="demo-step-title">Added, but silent</h2>
+          <p id="demo-step-caption">The bot is added. It says hello and then stays silent.</p>
+        </div>
+
+        <div class="demo-caption">
+          <div class="demo-controls" role="group" aria-label="Demo controls" data-i18n-attr="aria-label" data-i18n="demo.controls_aria">
+            <button class="btn btn-primary btn-sm" type="button" id="demo-next" data-i18n="demo.next" aria-label="Go to the next step" data-i18n-attr="aria-label">Next</button>
+            <button class="btn btn-secondary btn-sm" type="button" id="demo-prev" data-i18n="demo.prev" aria-label="Go to the previous step" data-i18n-attr="aria-label">Back</button>
+            <button class="btn btn-secondary btn-sm" type="button" id="demo-pause" aria-pressed="false" data-i18n="demo.pause">Pause</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="demo-replay" data-i18n="demo.replay">Replay</button>
+          </div>
+
+          <div class="demo-progress" id="demo-progress" role="group" aria-label="Demo steps" data-i18n-attr="aria-label" data-i18n="demo.timeline_aria"></div>
+
+          <p class="demo-help" id="demo-help" data-i18n="demo.note">Autoplay is about three seconds per step. Use Next, Replay or the dots to move at your own pace.</p>
+          <p class="demo-help is-hidden" id="demo-reduced" data-i18n="demo.reduced">Autoplay is off because your device asks for reduced motion. Advance manually.</p>
+        </div>
+
+        <div class="demo-caption">
+          <h3 data-i18n="demo.cta_title">Try it in your own group</h3>
+          <p data-i18n="demo.cta_body">The real bot runs in Telegram. Adding it takes one tap; an admin approves it.</p>
+          <div class="btn-row">
+            <a class="btn btn-telegram btn-sm" data-tg-link="startgroup" data-i18n="demo.try">Try in Telegram</a>
+            <a class="btn btn-secondary btn-sm" href="docs.html" data-i18n="demo.guide">Read the user guide</a>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="footer.note">Built for Cambodian university students. Billing is in USD; riel figures are approximate.</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+  <script src="demo.js"></script>
+</body>
+</html>

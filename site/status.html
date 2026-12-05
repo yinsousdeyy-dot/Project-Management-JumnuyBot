@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Status — JumnuyBot</title>
+  <meta name="description" content="Manual status page for JumnuyBot until v0.5: current component checks, an uptime badge placeholder and how to report an issue.">
+  <meta property="og:title" content="Status — JumnuyBot">
+  <meta property="og:description" content="Manual status page for JumnuyBot until v0.5: current component checks, an uptime badge placeholder and how to report an issue.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="status.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <div class="page-head">
+      <span class="eyebrow" data-i18n="nav.status">Status</span>
+      <h1 data-i18n="status.h1">Status</h1>
+      <p class="lead" data-i18n="status.lead">This page is updated by hand. There is no automated probe yet, so treat the badges as a snapshot, not a guarantee.</p>
+    </div>
+
+    <section class="section-tight">
+      <div class="grid grid-2">
+        <div class="status-badge">
+          <span class="label" data-i18n="status.badge.label">30-day uptime</span>
+          <span class="value" data-i18n="status.badge.value">—</span>
+          <span class="note" data-i18n="status.badge.note">Badge placeholder. Automated monitoring arrives in v0.5.</span>
+        </div>
+        <div class="note-box warn">
+          <h2 data-i18n="status.manual.title">Status page is manual until v0.5</h2>
+          <p data-i18n="status.manual.body">The operator checks the bot, the AI provider and Twilio before posting here. If something is broken and this page still looks green, the page is out of date — report it.</p>
+          <p class="small muted" data-i18n="status.checked">Last manual check: 6 December 2026, 09:00 ICT</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="components-title">
+      <h2 id="components-title" data-i18n="status.components.title">Components</h2>
+      <ul class="status-list">
+        <li>
+          <span class="status-dot" aria-hidden="true"></span>
+          <span data-i18n="status.component.bot">Telegram bot</span>
+          <span class="state" data-i18n="status.state.ok">Operational, checked by hand</span>
+        </li>
+        <li>
+          <span class="status-dot" aria-hidden="true"></span>
+          <span data-i18n="status.component.reminders">Reminders</span>
+          <span class="state" data-i18n="status.state.ok">Operational, checked by hand</span>
+        </li>
+        <li>
+          <span class="status-dot best" aria-hidden="true"></span>
+          <span data-i18n="status.component.ai">AI answers</span>
+          <span class="state" data-i18n="status.state.best">Best effort</span>
+        </li>
+        <li>
+          <span class="status-dot pilot" aria-hidden="true"></span>
+          <span data-i18n="status.component.calls">Phone calls</span>
+          <span class="state" data-i18n="status.state.pilot">Pilot</span>
+        </li>
+        <li>
+          <span class="status-dot pilot" aria-hidden="true"></span>
+          <span data-i18n="status.component.admin">Admin console</span>
+          <span class="state" data-i18n="status.state.pilot">Pilot</span>
+        </li>
+      </ul>
+    </section>
+
+    <section class="section" aria-labelledby="incidents-title">
+      <h2 id="incidents-title" data-i18n="status.incidents.title">Incidents</h2>
+      <p data-i18n="status.incidents.body">None recorded. When one happens, it will be listed here with a date and a plain-language summary.</p>
+    </section>
+
+    <section class="section">
+      <div class="cta-band">
+        <h2 data-i18n="status.report.title">Report an issue</h2>
+        <p data-i18n="status.report.body">Message @jumnuybot on Telegram with what you saw, the group and the approximate time in ICT.</p>
+        <div class="btn-row center">
+          <a class="btn btn-telegram" data-tg-link="plain" data-i18n="cta.talk">Message @jumnuybot</a>
+          <a class="btn btn-secondary" href="changelog.html" data-i18n="nav.changelog">Changelog</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="status.checked">Last manual check: 6 December 2026, 09:00 ICT</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

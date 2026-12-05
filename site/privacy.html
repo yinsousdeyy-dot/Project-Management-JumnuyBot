@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy — JumnuyBot</title>
+  <meta name="description" content="What JumnuyBot reads, stores, sends to an AI provider, and deletes. Consent first, 180-day default retention, /revoke and /purge always available.">
+  <meta property="og:title" content="Privacy — JumnuyBot">
+  <meta property="og:description" content="What JumnuyBot reads, stores, sends to an AI provider, and deletes. Consent first, 180-day default retention, /revoke and /purge always available.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="privacy.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap wrap-narrow">
+    <div class="page-head">
+      <span class="eyebrow" data-i18n="nav.privacy">Privacy</span>
+      <h1 data-i18n="privacy.h1">Privacy, in plain language</h1>
+      <p class="lead" data-i18n="privacy.lead">This page describes the self-hosted bot and the hosted demo service. It is a summary, not a legal contract.</p>
+      <p class="small muted" data-i18n="common.last_updated">Last updated 6 December 2026</p>
+    </div>
+
+    <div class="trust-panel mb-lg">
+      <h2 data-i18n="privacy.summary.title">The short version</h2>
+      <p data-i18n="privacy.summary.body">Nothing is read until an admin runs /authorize. /revoke stops it immediately. Students can export or delete their own archive.</p>
+    </div>
+
+    <div class="prose">
+      <h2 data-i18n="privacy.read.title">What we read</h2>
+      <p data-i18n="privacy.read.body">Group messages after an admin authorizes the group; direct messages you send to the bot; the phone number you opt in with. We do not read other chats, contacts or files on your device.</p>
+
+      <h2 data-i18n="privacy.not.title">What we do not do</h2>
+      <p data-i18n="privacy.not.body">No advertising, no selling data, no shadow profiles, no reading a group before consent. We do not train models on your messages.</p>
+
+      <h2 data-i18n="privacy.ai.title">AI processing</h2>
+      <p data-i18n="privacy.ai.body">When an AI feature runs, your question and the matching snippets go to our hosted model provider to write the answer. The provider processes the request; we do not store the prompt beyond the answer. Search, reminders and digests work without AI.</p>
+
+      <h2 data-i18n="privacy.calls.title">Phone calls</h2>
+      <p data-i18n="privacy.calls.body">/callme stores a number only after a one-time code. Twilio receives the number and a short script when a call is placed. /stopcalls deletes the number and the code.</p>
+
+      <h2 data-i18n="privacy.retention.title">Retention</h2>
+      <p data-i18n="privacy.retention.body">Messages are kept for 180 days by default, configurable per deployment. An admin can run /purge to delete older messages. Removing the bot stops ingestion; /revoke disables the group.</p>
+
+      <h2 data-i18n="privacy.rights.title">Your rights</h2>
+      <p data-i18n="privacy.rights.body">Ask the operator for a copy or deletion of your archive at any time. /purge deletes your private archive after a confirmation tap. Group admins can purge the group's shared archive.</p>
+
+      <h2 data-i18n="privacy.children.title">Students under 18</h2>
+      <p data-i18n="privacy.children.body">The bot is meant for university students. If you are under 18, use it with a guardian's permission.</p>
+
+      <h2 data-i18n="privacy.changes.title">Changes</h2>
+      <p data-i18n="privacy.changes.body">Material changes are posted here and in the changelog. The date at the top always reflects the current version.</p>
+
+      <div class="note-box">
+        <h2 data-i18n="privacy.contact.title">Questions</h2>
+        <p data-i18n="privacy.contact.body">Message @jumnuybot on Telegram and start the message with privacy.</p>
+        <div class="btn-row">
+          <a class="btn btn-telegram btn-sm" data-tg-link="plain" data-i18n="cta.talk">Message @jumnuybot</a>
+          <a class="btn btn-secondary btn-sm" href="about.html" data-i18n="nav.about">About</a>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="common.last_updated">Last updated 6 December 2026</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>
