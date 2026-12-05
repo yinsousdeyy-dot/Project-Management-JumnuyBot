@@ -1,5 +1,6 @@
-# Runtime and test dependencies for JumnuyBot (Sprint 3).
+# Runtime and test dependencies for JumnuyBot.
 python-dotenv>=1.0.1
 requests>=2.32.0
 pytest>=8.3.0
 python-telegram-bot[job-queue]==22.5
+streamlit>=1.57.0
