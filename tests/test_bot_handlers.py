@@ -893,6 +893,8 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
         "help",
         "ask",
         "today",
+        "week",
+        "month",
         "authorize",
         "revoke",
         "menu",
@@ -913,6 +915,14 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
         "decisions",
         "assign",
         "mytasks",
+        "callme",
+        "verify",
+        "stopcalls",
+        "purge",
+        "automation",
+        "automations",
+        "pricing",
+        "subscribe",
     }
 
     assert any(isinstance(h, ChatMemberHandler) for h in app.handlers)

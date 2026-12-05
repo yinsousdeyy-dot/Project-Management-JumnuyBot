@@ -290,23 +290,8 @@ def _match_deadline(text: str, now_local: datetime) -> _Match | None:
             return None
         return package(day, explicit_time, "high", match.span())
 
-    match = _NUMERIC_RE.search(text)
-    if match:
-        day_number = int(match.group(1))
-        month_number = int(match.group(2))
-        if not (1 <= month_number <= 12 and 1 <= day_number <= 31):
-            return None
-        year_given = match.group(3)
-        year = _normalize_year(year_given, today.year)
-        try:
-            day = date(year, month_number, day_number)
-        except ValueError:
-            return None
-        if not year_given:
-            day = _roll_forward(day, today)
-        confidence = "high" if year_given else "low"
-        return package(day, explicit_time, confidence, match.span())
-
+    # Month names and ISO dates win over the ambiguous ``DD/MM`` form, so
+    # "12/04 April" or "12/04/2026 (2026-04-12)" is read as April, not December.
     match = _DAY_MONTH_RE.search(text)
     if match:
         day_number = int(match.group(1))
@@ -329,6 +314,26 @@ def _match_deadline(text: str, now_local: datetime) -> _Match | None:
         month_number = _MONTHS.get(match.group(1).lower())
         day_number = int(match.group(2))
         if month_number is None:
+            return None
+        year_given = match.group(3)
+        year = _normalize_year(year_given, today.year)
+        try:
+            day = date(year, month_number, day_number)
+        except ValueError:
+            return None
+        if not year_given:
+            day = _roll_forward(day, today)
+        confidence = "high" if year_given else "low"
+        return package(day, explicit_time, confidence, match.span())
+
+    # Cambodia writes dates day-first, so ``12/04`` is 12 April. A year makes
+    # the intent explicit and raises confidence; without one the date rolls
+    # forward to its next occurrence.
+    match = _NUMERIC_RE.search(text)
+    if match:
+        day_number = int(match.group(1))
+        month_number = int(match.group(2))
+        if not (1 <= month_number <= 12 and 1 <= day_number <= 31):
             return None
         year_given = match.group(3)
         year = _normalize_year(year_given, today.year)
@@ -451,14 +456,26 @@ def parse_deadline(
         return None
 
 
-def strip_deadline_phrase(text: str) -> str:
+def strip_deadline_phrase(
+    text: str,
+    now: datetime | None = None,
+    tz: str = "UTC",
+) -> str:
     """Return ``text`` with its deadline expression and connectives removed.
 
     ``"Homework due Friday 5pm"`` becomes ``"Homework"``. When no deadline is
     recognized the input is returned with whitespace collapsed.
 
+    The reference instant and zone must match the caller's
+    :func:`parse_deadline` call: the roll-forward of a year-less date happens in
+    the caller's local ``today``, so stripping in a different zone would remove
+    a phrase for a different day around local midnight.
+
     Args:
         text: Free text that may contain a deadline phrase.
+        now: Reference instant. Naive values are interpreted in ``tz``.
+        tz: IANA zone name used to resolve wall-clock phrases. Unknown names
+            fall back to UTC.
 
     Returns:
         The remaining text, never ``None``.
@@ -468,7 +485,8 @@ def strip_deadline_phrase(text: str) -> str:
         return ""
     cleaned = text
     try:
-        match = _match_deadline(text, _local_now(None, timezone.utc))
+        zone = _resolve_zone(tz)
+        match = _match_deadline(text, _local_now(now, zone))
     except Exception:
         match = None
     if match is not None:

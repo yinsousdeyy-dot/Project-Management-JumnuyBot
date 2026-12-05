@@ -14,6 +14,7 @@ constructing :class:`AnnouncementSummarizer` with an empty API key.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -200,7 +201,14 @@ class RayuClient:
         base_url: Gateway base URL, for example
             ``https://gateway.rayucode.com/v1``.
         model: Model identifier sent in the request payload.
-        timeout: Per-request timeout in seconds.
+        timeout: Per-request timeout in seconds. This is the single AI timeout
+            shared by every hosted-model path.
+        on_usage: Optional callback receiving estimated
+            ``(prompt_tokens, completion_tokens)`` after each successful
+            response. Metering lives at the call site, so the client itself
+            stays free of storage concerns.
+        max_retries: Reserved for a future retry policy. The value is stored
+            but no retry loop runs yet, so a failing call still fails fast.
     """
 
     def __init__(
@@ -209,11 +217,15 @@ class RayuClient:
         base_url: str,
         model: str,
         timeout: int = 30,
+        on_usage: Callable[[int, int], None] | None = None,
+        max_retries: int = 0,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url
         self.model = model
         self.timeout = timeout
+        self.on_usage = on_usage
+        self.max_retries = max_retries
 
     @property
     def endpoint(self) -> str:
@@ -251,7 +263,14 @@ class RayuClient:
             content = response.json()["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError):
             return ""
-        return content if isinstance(content, str) else ""
+        answer = content if isinstance(content, str) else ""
+        if self.on_usage is not None:
+            try:
+                # Character-based estimate: ~4 characters per token.
+                self.on_usage(len(prompt) // 4, len(answer) // 4)
+            except Exception:  # noqa: BLE001 - metering must never break a reply
+                pass
+        return answer
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +411,10 @@ class AnnouncementSummarizer:
         db: Optional database used by :meth:`summarize_today`.
         client: Optional pre-built client exposing ``complete(prompt) -> str``.
             Tests inject fakes here so no network access occurs.
+        usage: Optional :class:`~src.ai_usage.UsageMeter`. When given, the
+            internally built :class:`RayuClient` reports estimated token usage
+            after every successful generation. Injected clients are left
+            untouched, so existing fakes keep working.
 
     SCRUM-34: the AI path is best-effort. Any missing key, empty answer, or
     exception degrades to a deterministic extractive summary instead of
@@ -403,16 +426,32 @@ class AnnouncementSummarizer:
         settings: Settings,
         db: Database | None = None,
         client: Any | None = None,
+        usage: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
+        self.usage = usage
         if client is not None:
             self.client: Any | None = client
         elif getattr(settings, "rayu_api_key", ""):
+            on_usage: Callable[[int, int], None] | None = None
+            if usage is not None:
+                def _record_usage(tokens_in: int, tokens_out: int) -> None:
+                    """Attribute one generation to the summarizer feature."""
+
+                    usage.record(
+                        0, 0, "announcement_summary", tokens_in, tokens_out
+                    )
+
+                on_usage = _record_usage
+            client_kwargs: dict[str, Any] = {}
+            if on_usage is not None:
+                client_kwargs["on_usage"] = on_usage
             self.client = RayuClient(
                 api_key=settings.rayu_api_key,
                 base_url=settings.rayu_base_url,
                 model=settings.rayu_model,
+                **client_kwargs,
             )
         else:
             self.client = None
@@ -434,7 +473,10 @@ class AnnouncementSummarizer:
         Returns:
             A dictionary with ``summary`` (str), ``sources`` (list of dicts
             with ``chat_id``, ``message_id``, ``date`` and ``text``),
-            ``uncertain`` (bool) and ``used_ai`` (bool). When no usable
+            ``uncertain`` (bool) and ``used_ai`` (bool). Non-empty batches
+            also report ``ai_failed``: ``True`` when an AI client was
+            configured but returned nothing usable. ``uncertain`` only ever
+            means the cited messages disagree about dates. When no usable
             message exists the result explicitly states that nothing relevant
             was found; no content is ever invented.
         """
@@ -442,7 +484,13 @@ class AnnouncementSummarizer:
         period = (period_label or "").strip() or _DEFAULT_PERIOD
         candidates = list(messages or [])
         relevant = [message for message in candidates if _as_text(message)]
-        used = relevant[:MAX_SOURCES]
+        if len(relevant) > MAX_SOURCES:
+            # Keep the digest aligned with the visible stats window: always
+            # show the model the latest messages, plus the oldest one so an
+            # earlier announcement that set the topic is still represented.
+            used = relevant[:1] + relevant[-(MAX_SOURCES - 1) :]
+        else:
+            used = relevant
 
         if not used:
             return {
@@ -480,16 +528,17 @@ class AnnouncementSummarizer:
                 f"No relevant announcements were found for {period}."
             )
 
-        conflicting_dates = _has_conflicting_dates(used)
-        # An attempted AI answer that came back empty is itself a reason to
-        # tell the user the digest is uncertain.
-        uncertain = conflicting_dates or (self.client is not None and not used_ai)
+        # An attempted AI answer that came back empty is reported separately:
+        # it never means the messages contradict each other.
+        uncertain = _has_conflicting_dates(used)
+        ai_failed = self.client is not None and not used_ai
 
         return {
             "summary": summary_text,
             "sources": sources,
             "uncertain": uncertain,
             "used_ai": used_ai,
+            "ai_failed": ai_failed,
         }
 
     def summarize_today(self, chat_id: int | None = None) -> dict[str, Any]:

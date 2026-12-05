@@ -42,7 +42,12 @@ class Settings:
     call_escalation_enabled: bool = True
     call_rate_limit_per_hour: int = 3
     critical_call_window_hours: int = 24
+    call_budget_monthly: int = 2
     recap_hours: int = 24
+    ai_timeout_seconds: int = 45
+    ai_daily_quota_per_user: int = 60
+    retention_days: int = 180
+    payment_webhook_secret: str = ""
 
 
 def _load_dotenv_if_available() -> None:
@@ -154,7 +159,12 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         call_escalation_enabled=_env_bool(source, "CALL_ESCALATION_ENABLED", True),
         call_rate_limit_per_hour=_env_int(source, "CALL_RATE_LIMIT_PER_HOUR", 3),
         critical_call_window_hours=_env_int(source, "CRITICAL_CALL_WINDOW_HOURS", 24),
+        call_budget_monthly=_env_int(source, "CALL_BUDGET_MONTHLY", 2),
         recap_hours=_env_int(source, "RECAP_HOURS", 24),
+        ai_timeout_seconds=_env_int(source, "AI_TIMEOUT_SECONDS", 45),
+        ai_daily_quota_per_user=_env_int(source, "AI_DAILY_QUOTA_PER_USER", 60),
+        retention_days=_env_int(source, "RETENTION_DAYS", 180),
+        payment_webhook_secret=_env_text(source, "PAYMENT_WEBHOOK_SECRET", ""),
     )
 
 
@@ -162,7 +172,36 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
 # Schema
 # ---------------------------------------------------------------------------
 
+#: Durable phone-call tables (per-user opt-in numbers and an audit log).
+#: Merged into :data:`TABLE_SCHEMA` so ``initialize()`` creates them and
+#: ``main.py`` counts them like every other table.
+CALL_TABLE_SQL: dict[str, str] = {
+    "call_log": """
+        CREATE TABLE IF NOT EXISTS call_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            assignment_id INTEGER,
+            user_id INTEGER NOT NULL DEFAULT 0,
+            provider TEXT NOT NULL DEFAULT '',
+            call_sid TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            attempt INTEGER NOT NULL DEFAULT 1,
+            cost_cents INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+    """,
+    "user_phones": """
+        CREATE TABLE IF NOT EXISTS user_phones (
+            user_id INTEGER PRIMARY KEY,
+            phone_e164 TEXT NOT NULL DEFAULT '',
+            verified_at TEXT NOT NULL DEFAULT '',
+            consent_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+    """,
+}
+
 TABLE_SCHEMA: dict[str, str] = {
+    **CALL_TABLE_SQL,
     "users": """
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
@@ -241,6 +280,10 @@ INDEXES: tuple[str, ...] = (
     "ON assignments (source_chat_id)",
     "CREATE INDEX IF NOT EXISTS idx_reminders_remind_at ON reminders (remind_at)",
     "CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders (user_id)",
+    # At most one logged call per task, enforced by the database itself so the
+    # once-per-task rule survives a restart even if the caller forgets to check.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_call_log_assignment "
+    "ON call_log (assignment_id)",
 )
 
 _ASSIGNMENT_UPDATABLE: frozenset[str] = frozenset(
@@ -264,6 +307,7 @@ _ASSIGNMENT_UPDATABLE: frozenset[str] = frozenset(
 #: are missing, so databases created by an older build keep working without a
 #: new table and without losing data.
 _COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "groups": (("username", "TEXT NOT NULL DEFAULT ''"),),
     "users": (("last_recap_at", "TEXT NOT NULL DEFAULT ''"),),
     "messages": (
         ("media_type", "TEXT NOT NULL DEFAULT ''"),
@@ -466,6 +510,39 @@ class Database:
         )
         return bool(rows[0]["authorized"]) if rows else False
 
+    def set_group_username(self, chat_id: int, username: str) -> None:
+        """Store a group's public ``@username``, creating the row when needed.
+
+        The value is stored without the leading ``@`` so it can be handed
+        straight to ``t.me/<username>/<message_id>``. The authorization flag and
+        title of an existing group are left untouched.
+        """
+
+        clean = (username or "").strip().lstrip("@")
+        now = _utc_now()
+        self.execute(
+            """
+            INSERT INTO groups
+                (chat_id, title, authorized, username, created_at, updated_at)
+            VALUES (?, '', 0, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                username = excluded.username,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, clean, now, now),
+        )
+
+    def get_group_username(self, chat_id: int) -> str:
+        """Return a group's public username without ``@`` (``""`` if unknown)."""
+
+        rows = self.query(
+            "SELECT username FROM groups WHERE chat_id = ?", (chat_id,)
+        )
+        if not rows:
+            return ""
+        value = rows[0]["username"]
+        return str(value).strip() if value else ""
+
     # -- messages ----------------------------------------------------------
 
     def add_message(self, msg: Message) -> bool:
@@ -506,9 +583,21 @@ class Database:
         return Message.from_row(rows[0]) if rows else None
 
     def list_messages(
-        self, chat_id: int | None = None, since: str | None = None
+        self,
+        chat_id: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
     ) -> list[Message]:
-        """List messages, optionally filtered by chat and ISO date lower bound."""
+        """List messages, optionally filtered by chat and ISO date bounds.
+
+        Args:
+            chat_id: Optional Telegram chat filter.
+            since: Optional inclusive ISO-8601 lower bound on the message date.
+            until: Optional exclusive ISO-8601 upper bound on the message date.
+
+        Returns:
+            Matching messages ordered by date then message id, ascending.
+        """
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -518,6 +607,9 @@ class Database:
         if since is not None:
             clauses.append("date >= ?")
             params.append(since)
+        if until is not None:
+            clauses.append("date < ?")
+            params.append(until)
         sql = "SELECT * FROM messages"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -529,13 +621,15 @@ class Database:
         chat_ids: Iterable[int],
         since: str | None = None,
         media_only: bool = False,
+        until: str | None = None,
     ) -> list[Message]:
         """List messages from several chats, newest last.
 
         Args:
             chat_ids: Chat identifiers to include. An empty iterable yields ``[]``.
-            since: Optional ISO-8601 lower bound on the message date.
+            since: Optional inclusive ISO-8601 lower bound on the message date.
             media_only: When ``True`` only messages carrying media are returned.
+            until: Optional exclusive ISO-8601 upper bound on the message date.
 
         Returns:
             Matching :class:`~src.models.Message` objects ordered by date then
@@ -556,6 +650,9 @@ class Database:
         if since is not None:
             clauses.append("date >= ?")
             params.append(since)
+        if until is not None:
+            clauses.append("date < ?")
+            params.append(until)
         if media_only:
             clauses.append("(media_type <> '' OR file_id <> '')")
         sql = (
@@ -571,12 +668,81 @@ class Database:
         cursor = self.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
         return int(cursor.rowcount)
 
+    def delete_messages_before(self, chat_id: int, before_iso: str) -> int:
+        """Delete a chat's messages older than ``before_iso``, returning the count.
+
+        Dates are compared as ISO-8601 text, which sorts chronologically for
+        the timezone-normalized strings stored by ingestion. The group row and
+        any newer messages are left untouched.
+        """
+
+        cursor = self.execute(
+            "DELETE FROM messages WHERE chat_id = ? AND date < ?",
+            (int(chat_id), str(before_iso)),
+        )
+        return int(cursor.rowcount)
+
+    def update_message_text(self, chat_id: int, message_id: int, text: str) -> bool:
+        """Replace a stored message's text, returning whether a row changed.
+
+        Only the body is rewritten: the sender, date and media metadata stay as
+        they were, so an edit keeps the message in its original place in the
+        conversation. ``False`` means the message was never stored (or was
+        already purged), which callers treat as "nothing to sync".
+        """
+
+        cursor = self.execute(
+            "UPDATE messages SET text = ? WHERE chat_id = ? AND message_id = ?",
+            (str(text), int(chat_id), int(message_id)),
+        )
+        return cursor.rowcount > 0
+
+    def record_message_edit(
+        self,
+        chat_id: int,
+        message_id: int,
+        old_text: str,
+        new_text: str,
+        edited_at: str,
+    ) -> int:
+        """Append one edit-history row and return its generated identifier.
+
+        The ``message_edits`` table is owned by the ingestion module, which
+        creates it on construction. A missing table therefore only means no edit
+        was ever synced: the insert is skipped and ``0`` is returned instead of
+        raising, so a read-only or legacy database cannot break ingestion.
+
+        Args:
+            chat_id: Telegram chat identifier of the edited message.
+            message_id: Per-chat Telegram message identifier.
+            old_text: Text that was stored before the edit.
+            new_text: Text supplied by the edit.
+            edited_at: ISO-8601 timestamp of the edit.
+
+        Returns:
+            The new row id, or ``0`` when the history could not be recorded.
+        """
+
+        try:
+            cursor = self.execute(
+                """
+                INSERT INTO message_edits
+                    (chat_id, message_id, old_text, new_text, edited_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (int(chat_id), int(message_id), str(old_text), str(new_text),
+                 str(edited_at)),
+            )
+        except sqlite3.Error:
+            return 0
+        return int(cursor.lastrowid or 0)
+
     # -- assignments -------------------------------------------------------
 
     def add_assignment(
         self,
         title: str,
-        due_date: str,
+        due_date: str | None,
         source_chat_id: int | None = None,
         source_message_id: int | None = None,
         owner_user_id: int | None = None,
@@ -695,6 +861,26 @@ class Database:
         )
         return cursor.rowcount > 0
 
+    def cancel_pending_reminders(self, assignment_id: int) -> int:
+        """Retire every unsent reminder of an assignment, returning the count.
+
+        The ``reminders`` table has no ``cancelled`` column, so cancellation is
+        recorded with the existing ``sent`` flag: a cancelled reminder is never
+        picked up by :meth:`list_due_reminders` again. The schema is unchanged.
+
+        Args:
+            assignment_id: Assignment whose pending reminders are retired.
+
+        Returns:
+            The number of reminder rows that were still unsent.
+        """
+
+        cursor = self.execute(
+            "UPDATE reminders SET sent = 1 WHERE assignment_id = ? AND sent = 0",
+            (int(assignment_id),),
+        )
+        return int(cursor.rowcount)
+
     def list_due_reminders(
         self, now_iso: str, user_id: int | None = None
     ) -> list[dict[str, Any]]:
@@ -775,7 +961,8 @@ class Database:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += (
-            " ORDER BY urgent DESC, (due_date IS NULL) ASC, "
+            " ORDER BY urgent DESC, "
+            "CASE WHEN due_date IS NULL OR due_date = '' THEN 1 ELSE 0 END, "
             "due_date ASC, id ASC"
         )
         return self.query(sql, tuple(params))
@@ -824,3 +1011,154 @@ class Database:
             (iso, _utc_now(), assignment_id),
         )
         return cursor.rowcount > 0
+
+    # -- per-user phones and the durable call log --------------------------
+
+    def set_user_phone(
+        self, user_id: int, phone_e164: str, verified: bool = False
+    ) -> None:
+        """Store (or replace) a user's opt-in number, unverified by default.
+
+        Storing a number is itself the consent step, so ``consent_at`` is
+        refreshed on every change. ``verified_at`` is only set when the caller
+        explicitly passes ``verified=True`` or later calls
+        :meth:`verify_user_phone`.
+        """
+
+        now = _utc_now()
+        verified_at = now if verified else ""
+        self.execute(
+            """
+            INSERT INTO user_phones
+                (user_id, phone_e164, verified_at, consent_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                phone_e164 = excluded.phone_e164,
+                verified_at = excluded.verified_at,
+                consent_at = excluded.consent_at
+            """,
+            (int(user_id), str(phone_e164).strip(), verified_at, now, now),
+        )
+
+    def get_user_phone(self, user_id: int) -> dict[str, Any] | None:
+        """Return a user's phone row, or ``None`` when they never opted in."""
+
+        rows = self.query(
+            "SELECT * FROM user_phones WHERE user_id = ?", (int(user_id),)
+        )
+        return rows[0] if rows else None
+
+    def verify_user_phone(self, user_id: int) -> bool:
+        """Mark an existing number as verified, returning whether a row changed."""
+
+        cursor = self.execute(
+            "UPDATE user_phones SET verified_at = ? WHERE user_id = ?",
+            (_utc_now(), int(user_id)),
+        )
+        return cursor.rowcount > 0
+
+    def delete_user_phone(self, user_id: int) -> bool:
+        """Forget a user's number (``/stopcalls``), returning whether one existed."""
+
+        cursor = self.execute(
+            "DELETE FROM user_phones WHERE user_id = ?", (int(user_id),)
+        )
+        return cursor.rowcount > 0
+
+    def record_call(
+        self,
+        assignment_id: int | None,
+        user_id: int,
+        provider: str,
+        call_sid: str,
+        status: str,
+        attempt: int = 1,
+        created_at: str = "",
+    ) -> int:
+        """Log a call attempt, ignoring duplicates for the same assignment.
+
+        The unique index on ``call_log.assignment_id`` enforces at most one
+        row per task, so a repeated attempt is silently ignored and ``0`` is
+        returned. Callers that need the once-per-task rule across restarts can
+        therefore rely on the database rather than on in-memory state.
+
+        Args:
+            assignment_id: Task the call belongs to (``None`` is allowed and
+                never collides because SQLite treats NULLs as distinct).
+            user_id: Owner whose number was dialled.
+            provider: ``twilio``, ``dry-run`` or another transport name.
+            call_sid: Provider call identifier when one was returned.
+            status: ``placed``, ``failed``, ``dry_run``, ``budget_exceeded``
+                or ``no_phone``.
+            attempt: 1-based attempt counter.
+            created_at: ISO-8601 instant of the decision. Defaults to now so
+                the log and the monthly budget are always read from the same
+                clock the caller used.
+
+        Returns:
+            The new row id, or ``0`` when the insert was ignored as a duplicate.
+        """
+
+        cursor = self.execute(
+            """
+            INSERT OR IGNORE INTO call_log
+                (assignment_id, user_id, provider, call_sid, status, attempt,
+                 cost_cents, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                assignment_id,
+                int(user_id),
+                str(provider or ""),
+                str(call_sid or ""),
+                str(status or ""),
+                int(attempt),
+                str(created_at or "") or _utc_now(),
+            ),
+        )
+        return int(cursor.lastrowid or 0) if cursor.rowcount else 0
+
+    def get_call(self, assignment_id: int) -> dict[str, Any] | None:
+        """Return the logged call for a task, or ``None`` when there is none."""
+
+        rows = self.query(
+            "SELECT * FROM call_log WHERE assignment_id = ?",
+            (int(assignment_id),),
+        )
+        return rows[0] if rows else None
+
+    def count_calls_since(self, user_id: int, since_iso: str) -> int:
+        """Count logged call attempts for a user at or after ``since_iso``."""
+
+        rows = self.query(
+            "SELECT COUNT(*) AS total FROM call_log "
+            "WHERE user_id = ? AND created_at >= ?",
+            (int(user_id), since_iso),
+        )
+        return int(rows[0]["total"]) if rows else 0
+
+    def count_calls_month(self, user_id: int, month_iso: str) -> int:
+        """Count dialled calls for a user in a billing month starting at ``month_iso``.
+
+        The window is ``[month_iso, month_iso + 1 month)`` computed by string
+        comparison on ISO-8601 prefixes, which stays correct for the fixed
+        ``YYYY-MM`` month form the caller passes.
+
+        Only attempts that actually reached the provider (``placed`` or
+        ``failed``) are counted: bookkeeping rows for a missing number, a dry
+        run or an exhausted budget never consume the monthly allowance.
+        """
+
+        prefix = str(month_iso)
+        if len(prefix) == 7:  # ``YYYY-MM`` month key
+            end = f"{prefix}-32"
+            start = f"{prefix}-01"
+        else:  # full ISO instant: count everything from it onwards
+            start, end = prefix, "~"
+        rows = self.query(
+            "SELECT COUNT(*) AS total FROM call_log "
+            "WHERE user_id = ? AND created_at >= ? AND created_at < ? "
+            "AND status IN ('placed', 'failed')",
+            (int(user_id), start, end),
+        )
+        return int(rows[0]["total"]) if rows else 0

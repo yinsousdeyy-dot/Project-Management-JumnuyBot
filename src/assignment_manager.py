@@ -16,7 +16,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone, tzinfo
-from typing import Any
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.config import Database, Settings
@@ -27,6 +27,7 @@ __all__ = [
     "DeadlineCandidate",
     "ReminderScheduler",
     "VALID_STATUSES",
+    "can_manage_task",
     "detect_candidate_deadlines",
     "parse_due_date",
 ]
@@ -116,6 +117,61 @@ _TIME_RE = re.compile(
 
 _DEFAULT_DUE_TIME = time(23, 59)
 _TITLE_LIMIT = 120
+
+
+def _as_id(value: Any) -> int | None:
+    """Coerce a Telegram id to ``int``, returning ``None`` for anything else."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def can_manage_task(
+    row: dict[str, Any] | None,
+    actor_id: int | None,
+    chat_id: int | None = None,
+    *,
+    admin_user_ids: Sequence[int] = (),
+) -> bool:
+    """Return whether ``actor_id`` may confirm/manage the assignment ``row``.
+
+    Without an actor (internal jobs, scripts, and legacy callers) the check is
+    permissive, which is the historical behaviour. With an actor supplied, the
+    actor must be the task owner, a configured admin, or the task must carry no
+    ``source_chat_id`` (a personal/manual task). Merely sharing a group is not
+    enough: group tasks belong to the user recorded on them.
+
+    ``chat_id`` identifies the chat the actor is acting in. Every Telegram
+    handler passes it, which is what closes the IDOR. An unscoped caller
+    (``chat_id=None``) is trusted in-process code with no request context, so
+    it keeps the permissive path that predates this check.
+    """
+
+    if actor_id is None:
+        return True
+    if not row:
+        return False
+
+    actor = _as_id(actor_id)
+    if actor is None:
+        return True
+
+    for admin in admin_user_ids or ():
+        if _as_id(admin) == actor:
+            return True
+
+    owner = _as_id(row.get("owner_user_id"))
+    if owner is not None and owner == actor:
+        return True
+
+    if _as_id(row.get("source_chat_id")) is None:
+        return True
+
+    return chat_id is None
 
 
 @dataclass(frozen=True)
@@ -401,16 +457,27 @@ class ReminderScheduler:
         assignment_id: int,
         user_id: int,
         lead_minutes: int | None = None,
+        actor_id: int | None = None,
+        chat_id: int | None = None,
     ) -> tuple[int | None, str]:
         """Schedule a reminder for ``assignment_id`` and ``user_id``.
 
         Avoids creating duplicate unsent reminders for the same
-        ``(assignment_id, user_id)`` pair.
+        ``(assignment_id, user_id)`` pair. When ``actor_id`` is supplied it must
+        be allowed to manage the task (owner, admin, same chat, or an unscoped
+        task); without an actor the historical permissive behaviour holds.
         """
 
         assignment = self.db.get_assignment(int(assignment_id))
         if assignment is None:
             return None, f"Assignment #{assignment_id} not found."
+        if actor_id is not None and not can_manage_task(
+            assignment,
+            actor_id,
+            chat_id,
+            admin_user_ids=getattr(self.settings, "admin_user_ids", ()),
+        ):
+            return None, f"You don't have access to task #{assignment_id}."
         if assignment.get("status") in {"done", "dismissed"}:
             return None, f"Assignment #{assignment_id} is already {assignment.get('status')}."
         due_date = assignment.get("due_date") or ""
@@ -588,16 +655,34 @@ class AssignmentManager:
             self.scheduler.schedule_reminder(assignment_id, owner_user_id)
         return assignment_id, f"Saved assignment #{assignment_id}: {clean_title} (due {due_iso})."
 
+    def can_manage_task(
+        self,
+        row: dict[str, Any] | None,
+        actor_id: int | None,
+        chat_id: int | None = None,
+    ) -> bool:
+        """Return whether ``actor_id`` may act on ``row`` (see the module helper)."""
+
+        return can_manage_task(
+            row,
+            actor_id,
+            chat_id,
+            admin_user_ids=getattr(self.settings, "admin_user_ids", ()),
+        )
+
     def confirm_task(
         self,
         assignment_id: int,
         actor_id: int | None = None,
+        chat_id: int | None = None,
     ) -> tuple[bool, str]:
         """Confirm a candidate assignment and schedule a reminder for ``actor_id``."""
 
         row = self.db.get_assignment(int(assignment_id))
         if row is None:
             return False, f"Assignment #{assignment_id} not found."
+        if not self.can_manage_task(row, actor_id, chat_id):
+            return False, f"You don't have access to task #{assignment_id}."
 
         fields: dict[str, Any] = {"status": "confirmed"}
         if actor_id is not None and not row.get("owner_user_id"):
@@ -610,39 +695,78 @@ class AssignmentManager:
             return True, f"Confirmed assignment #{assignment_id}: {row['title']}.\n{rem_msg}"
         return True, f"Confirmed assignment #{assignment_id}: {row['title']}."
 
-    def complete_task(self, assignment_id: int) -> tuple[bool, str]:
+    def complete_task(
+        self,
+        assignment_id: int,
+        actor_id: int | None = None,
+        chat_id: int | None = None,
+    ) -> tuple[bool, str]:
         """Mark an assignment as done."""
 
         row = self.db.get_assignment(int(assignment_id))
         if row is None:
             return False, f"Assignment #{assignment_id} not found."
+        if not self.can_manage_task(row, actor_id, chat_id):
+            return False, f"You don't have access to task #{assignment_id}."
         self.db.update_assignment(int(assignment_id), status="done")
+        self._cancel_reminders(int(assignment_id))
         return True, f"Marked assignment #{assignment_id} as done: {row['title']}."
 
-    def dismiss_task(self, assignment_id: int) -> tuple[bool, str]:
+    def dismiss_task(
+        self,
+        assignment_id: int,
+        actor_id: int | None = None,
+        chat_id: int | None = None,
+    ) -> tuple[bool, str]:
         """Dismiss a false-positive candidate assignment."""
 
         row = self.db.get_assignment(int(assignment_id))
         if row is None:
             return False, f"Assignment #{assignment_id} not found."
+        if not self.can_manage_task(row, actor_id, chat_id):
+            return False, f"You don't have access to task #{assignment_id}."
         self.db.update_assignment(int(assignment_id), status="dismissed")
+        self._cancel_reminders(int(assignment_id))
         return True, f"Dismissed assignment #{assignment_id}: {row['title']}."
 
     def reschedule_task(
-        self, assignment_id: int, new_due_date_text: str
+        self,
+        assignment_id: int,
+        new_due_date_text: str,
+        actor_id: int | None = None,
+        chat_id: int | None = None,
     ) -> tuple[bool, str]:
         """Update an assignment's due date."""
 
         row = self.db.get_assignment(int(assignment_id))
         if row is None:
             return False, f"Assignment #{assignment_id} not found."
+        if not self.can_manage_task(row, actor_id, chat_id):
+            return False, f"You don't have access to task #{assignment_id}."
         due_iso = parse_due_date(
             new_due_date_text, tz_name=self.settings.default_timezone
         )
         if due_iso is None:
             return False, "Could not understand that due date. Try YYYY-MM-DD or 'tomorrow 17:00'."
         self.db.update_assignment(int(assignment_id), due_date=due_iso)
+        # An old reminder points at the previous deadline, so it is retired
+        # before a fresh one is scheduled at the user's lead time.
+        self._cancel_reminders(int(assignment_id))
+        target_user = row.get("owner_user_id") or actor_id
+        if target_user is not None and row.get("status") not in {"done", "dismissed"}:
+            self.scheduler.schedule_reminder(int(assignment_id), int(target_user))
         return True, f"Rescheduled assignment #{assignment_id} to {due_iso}."
+
+    def _cancel_reminders(self, assignment_id: int) -> int:
+        """Retire pending reminders for ``assignment_id``, logging failures."""
+
+        try:
+            return self.db.cancel_pending_reminders(int(assignment_id))
+        except Exception:  # noqa: BLE001 - the status change already happened
+            logger.exception(
+                "Could not cancel reminders for assignment #%s", assignment_id
+            )
+            return 0
 
     def list_tasks(
         self, chat_id: int | None = None, status: str | None = None

@@ -17,7 +17,18 @@ from src.config import (
 )
 from src.models import Message, SearchHit, SourceRef
 
-EXPECTED_TABLES = {"users", "groups", "messages", "assignments", "reminders"}
+#: Every table ``Database.initialize()`` creates. Per-user call tables joined
+#: the five Sprint 3 tables in SCRUM-47; lazily-created tables (``phone_otps``,
+#: ``message_edits``, ``group_retention``) are deliberately absent.
+EXPECTED_TABLES = {
+    "users",
+    "groups",
+    "messages",
+    "assignments",
+    "reminders",
+    "call_log",
+    "user_phones",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +197,7 @@ def test_initialize_creates_exactly_five_tables(db: Database) -> None:
         "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
     )
 
-    assert len(rows) == 5
+    assert len(rows) == len(EXPECTED_TABLES)
     assert {row["name"] for row in rows} == EXPECTED_TABLES
 
 
@@ -215,7 +226,7 @@ def test_initialize_is_idempotent(db: Database) -> None:
         "SELECT name FROM sqlite_master "
         "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
     )
-    assert len(rows) == 5
+    assert len(rows) == len(EXPECTED_TABLES)
 
 
 def test_memory_databases_are_isolated() -> None:

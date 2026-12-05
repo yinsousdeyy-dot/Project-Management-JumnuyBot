@@ -366,7 +366,12 @@ def test_deadline_reschedule_updates_due_date_and_updated_at(
 
 
 def test_initialize_creates_exactly_the_five_tables(db: Database) -> None:
-    """SCRUM-37 foundation check: the schema has exactly the five Sprint 3 tables."""
+    """SCRUM-37 foundation check: the schema has exactly the Sprint 3 tables.
+
+    ``call_log`` and ``user_phones`` were added by SCRUM-47's per-user call
+    opt-in; lazily-created tables (``phone_otps``, ``message_edits``,
+    ``group_retention``) are created by their own modules, not here.
+    """
 
     db.initialize()  # idempotent second call must not change the table set
     names = {
@@ -376,7 +381,15 @@ def test_initialize_creates_exactly_the_five_tables(db: Database) -> None:
             "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    assert names == {"users", "groups", "messages", "assignments", "reminders"}
+    assert names == {
+        "users",
+        "groups",
+        "messages",
+        "assignments",
+        "reminders",
+        "call_log",
+        "user_phones",
+    }
 
 
 # ---------------------------------------------------------------------------

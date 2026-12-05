@@ -26,7 +26,7 @@ from src.bot_handlers import BOT_COMMANDS, register_handlers
 from src.bot_services import BotServices, build_services
 from src.config import Settings, load_settings
 
-__all__ = ["build_application", "run"]
+__all__ = ["build_application", "missing_token_message", "run"]
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,24 @@ async def _post_init(app: Application) -> None:
         )
     except Exception:
         logger.debug("Could not register bot command menu")
+
+
+def missing_token_message(settings: Settings) -> str | None:
+    """Return the fixed missing-token message when no usable token is set.
+
+    Args:
+        settings: Runtime settings to inspect.
+
+    Returns:
+        :data:`_MISSING_TOKEN_MESSAGE` when ``settings.telegram_bot_token`` is
+        blank or whitespace-only, else ``None``. The message names the
+        environment variable and never contains a secret value.
+    """
+
+    token = getattr(settings, "telegram_bot_token", "")
+    if not token or not str(token).strip():
+        return _MISSING_TOKEN_MESSAGE
+    return None
 
 
 def build_application(

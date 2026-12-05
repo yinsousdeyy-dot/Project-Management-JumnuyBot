@@ -101,7 +101,7 @@ def test_fake_client_summary_uses_ai_and_populates_sources() -> None:
     assert "Midterm exam is on 20 May 2026." in prompt
 
 
-def test_empty_ai_response_falls_back_and_flags_uncertain() -> None:
+def test_empty_ai_response_falls_back_and_flags_ai_failed() -> None:
     messages = [make_message(1, "Exam room changed to B201.")]
     client = FakeClient("")
     summarizer = AnnouncementSummarizer(make_settings(), client=client)
@@ -111,7 +111,9 @@ def test_empty_ai_response_falls_back_and_flags_uncertain() -> None:
     assert result["used_ai"] is False
     assert result["summary"] == "- Exam room changed to B201."
     assert result["sources"][0]["message_id"] == 1
-    assert result["uncertain"] is True
+    # D-11: AI failure is reported via ai_failed, not uncertainty.
+    assert result["uncertain"] is False
+    assert result["ai_failed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +133,9 @@ def test_client_exception_falls_back_to_extractive_summary() -> None:
     result = summarizer.summarize(messages)
 
     assert result["used_ai"] is False
-    assert result["uncertain"] is True  # AI was attempted and produced nothing
+    # D-11: AI failure is reported via ai_failed, not uncertainty.
+    assert result["uncertain"] is False
+    assert result["ai_failed"] is True
     lines = result["summary"].splitlines()
     assert len(lines) == MAX_BULLETS
     assert lines == [
@@ -249,9 +253,11 @@ def test_sources_are_capped_and_excerpts_truncated() -> None:
 
     assert len(messages) > MAX_SOURCES
     assert len(result["sources"]) == MAX_SOURCES
-    assert [source["message_id"] for source in result["sources"]] == list(
-        range(1, MAX_SOURCES + 1)
-    )
+    # D-07: prompt uses first + latest messages.
+    assert [source["message_id"] for source in result["sources"]] == [
+        1,
+        7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ]
     for source in result["sources"]:
         assert len(source["text"]) <= EXCERPT_LIMIT
         assert set(source) == {"chat_id", "message_id", "date", "text"}

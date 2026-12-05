@@ -24,14 +24,16 @@ there, which is why ingestion is always called with
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from sqlite3 import IntegrityError
 from typing import Any, Iterable
 
 from src.call_escalation import CallEscalator, build_call_message
 from src.config import Database, Settings
 from src.deadline_parser import ParsedDeadline, parse_deadline, strip_deadline_phrase
-from src.message_search import MessageSearch, tokenize
+from src.message_search import MessageSearch, tokenize, visible_chat_ids
 from src.models import Message
 from src.source_references import message_link
 from src.urgency import UrgencyAnalyzer
@@ -55,6 +57,11 @@ __all__ = [
     "pop_pending",
     "set_pending",
 ]
+
+logger = logging.getLogger(__name__)
+
+#: Assignment statuses whose reminders must never reach the user.
+CLOSED_STATUSES = frozenset({"done", "dismissed"})
 
 # ---------------------------------------------------------------------------
 # Reply keyboard labels
@@ -104,6 +111,10 @@ EARLY_REMINDER_THRESHOLD_HOURS = 25
 
 #: Window used by the call rate limiter, in hours.
 CALL_WINDOW_HOURS = 1
+
+#: Appended to replies whenever a call could not be placed because the user has
+#: no verified number. Kept as a constant so every path says the same thing.
+CALL_PHONE_HINT = "Add & verify a number with /callme <phone> to get calls."
 
 #: Upcoming window used by the recap, in days.
 UPCOMING_DAYS = 7
@@ -405,7 +416,7 @@ class PersonalAssistant:
             important_flag=important_flag,
         )
 
-        due_iso = _iso(deadline.due_at) if deadline is not None else ""
+        due_iso = _iso(deadline.due_at) if deadline is not None else None
         assignment_id = self.db.add_assignment(
             title,
             due_iso,
@@ -463,10 +474,40 @@ class PersonalAssistant:
         user_id: int,
         reference: datetime,
     ) -> tuple[Any | None, str]:
-        """Place an escalation call when the rate limit allows it."""
+        """Call the task owner when their verified number and budget allow it.
 
-        if not self.calls.enabled():
+        The destination is resolved per user (see :meth:`_resolve_phone`), so
+        one person's number is never dialled for another person's task. A
+        missing or unverified number, a full call budget and a dry-run
+        configuration all skip the network but still leave an audit row in
+        ``call_log`` so the once-per-task rule survives restarts.
+        """
+
+        resolution = self._resolve_phone(user_id)
+        destination = resolution["phone"]
+
+        if not self._dialing_configured():
+            # No credentials: never touch the network, but keep the audit trail
+            # and honour once-per-task just like a placed call.
+            self._record_call_attempt(
+                int(task.get("id") or 0),
+                user_id,
+                reference,
+                status="dry_run",
+                provider="dry-run",
+            )
             return None, "disabled"
+
+        if not destination:
+            self._record_call_attempt(
+                int(task.get("id") or 0),
+                user_id,
+                reference,
+                status="no_phone",
+                provider="",
+            )
+            return None, "no-phone"
+
         since = _iso(reference - timedelta(hours=CALL_WINDOW_HOURS))
         try:
             recent = int(self.db.count_recent_calls(user_id, since))
@@ -474,22 +515,119 @@ class PersonalAssistant:
             recent = 0
         if recent >= max(int(self.settings.call_rate_limit_per_hour or 0), 0):
             return None, "rate-limited"
+
+        if self._budget_exhausted(user_id, reference):
+            self._record_call_attempt(
+                int(task.get("id") or 0),
+                user_id,
+                reference,
+                status="budget_exceeded",
+                provider="",
+            )
+            return None, "budget-exceeded"
+
+        assignment_id = int(task.get("id") or 0)
         try:
-            result = self.calls.place_call(
-                build_call_message(task, verdict),
-                self.settings.owner_phone_number,
+            result = self._dial(destination).place_call(
+                build_call_message(task, verdict), destination
             )
         except Exception:  # noqa: BLE001 - provider failures are reported, not raised
+            self._record_call_attempt(
+                assignment_id, user_id, reference, status="failed", provider="twilio"
+            )
             return None, "failed"
         if getattr(result, "placed", False):
-            try:
-                self.db.record_call_attempt(
-                    int(task.get("id") or 0), _iso(reference)
-                )
-            except Exception:  # noqa: BLE001 - bookkeeping is best effort
-                pass
+            self._record_call_attempt(
+                assignment_id,
+                user_id,
+                reference,
+                status="placed",
+                provider=str(getattr(result, "provider", "") or "twilio"),
+                call_sid=str(getattr(result, "call_sid", "") or ""),
+            )
             return result, "placed"
+        self._record_call_attempt(
+            assignment_id,
+            user_id,
+            reference,
+            status="failed",
+            provider=str(getattr(result, "provider", "") or "twilio"),
+        )
         return result, "failed"
+
+    def _dialing_configured(self) -> bool:
+        """Return whether Twilio credentials are present, ignoring the number.
+
+        ``CallEscalator.enabled()`` also requires a global
+        ``OWNER_PHONE_NUMBER``. Per-user calls only need the credentials; the
+        destination comes from :meth:`_resolve_phone`.
+        """
+
+        return all(
+            str(getattr(self.settings, name, "") or "").strip()
+            for name in (
+                "twilio_account_sid",
+                "twilio_auth_token",
+                "twilio_from_number",
+            )
+        )
+
+    def _dial(self, destination: str) -> Any:
+        """Return an escalator whose ``enabled()`` also accepts ``destination``.
+
+        ``CallEscalator.enabled()`` requires ``settings.owner_phone_number``, a
+        global value that no longer exists for per-user calls. A real escalator
+        is therefore re-bound to a settings copy carrying the destination and
+        sharing the same transport (so injected fakes are preserved). Any other
+        object is used as-is: it is already a test double.
+        """
+
+        calls = self.calls
+        if type(calls) is not CallEscalator:  # injected fake or subclass
+            return calls
+        if str(calls.settings.owner_phone_number or "").strip() == destination:
+            return calls
+        if not destination:
+            return calls
+        bound = replace(calls.settings, owner_phone_number=destination)
+        return CallEscalator(bound, transport=calls.transport)
+
+    def _resolve_phone(self, user_id: int) -> dict[str, Any]:
+        """Resolve who should be dialled for ``user_id``.
+
+        Returns:
+            ``{"phone": str, "source": "user"|"legacy"|""}``. A verified
+            per-user number always wins. When the user has no stored number the
+            legacy global ``OWNER_PHONE_NUMBER`` is used so an existing install
+            keeps working, and ``source`` is ``"legacy"`` so the reply can say
+            so. An unverified number never yields a destination.
+        """
+
+        try:
+            row = self.db.get_user_phone(int(user_id))
+        except Exception:  # noqa: BLE001 - a broken read means no number
+            row = None
+        if row:
+            phone = str(row.get("phone_e164") or "").strip()
+            if phone and str(row.get("verified_at") or "").strip():
+                return {"phone": phone, "source": "user"}
+            return {"phone": "", "source": "unverified" if phone else ""}
+        legacy = str(self.settings.owner_phone_number or "").strip()
+        if legacy:
+            return {"phone": legacy, "source": "legacy"}
+        return {"phone": "", "source": ""}
+
+    def _budget_exhausted(self, user_id: int, reference: datetime) -> bool:
+        """Return whether ``user_id`` already used this month's call budget."""
+
+        budget = max(int(self.settings.call_budget_monthly or 0), 0)
+        if budget == 0:
+            return True
+        try:
+            used = int(self.db.count_calls_month(user_id, reference.strftime("%Y-%m")))
+        except Exception:  # noqa: BLE001 - an unreadable counter allows the call
+            return False
+        return used >= budget
 
     def _render_task_reply(
         self,
@@ -523,9 +661,19 @@ class PersonalAssistant:
         state = outcome.call_state
         if state == "placed":
             sid = getattr(outcome.call, "call_sid", "") or ""
-            return f"Call placed to {self.settings.owner_phone_number}." + (
-                f" (sid {sid})" if sid else ""
+            resolution = self._resolve_phone(
+                int(outcome.task.get("owner_user_id") or 0)
             )
+            phone = resolution["phone"] or self.settings.owner_phone_number
+            line = f"Call placed to {phone}."
+            if resolution["source"] == "legacy":
+                line += (
+                    " That is the legacy global OWNER_PHONE_NUMBER; send"
+                    " /callme <phone> to use your own number."
+                )
+            if sid:
+                line += f" (sid {sid})"
+            return line
         if state == "rate-limited":
             return (
                 "Call skipped: hourly call limit reached "
@@ -535,6 +683,14 @@ class PersonalAssistant:
             return (
                 "Call not placed: escalation is not configured. "
                 "Set the TWILIO_* and OWNER_PHONE_NUMBER variables to enable it."
+                f"\n{CALL_PHONE_HINT}"
+            )
+        if state == "no-phone":
+            return f"Call not placed: no verified number on file.\n{CALL_PHONE_HINT}"
+        if state == "budget-exceeded":
+            return (
+                "Call skipped: monthly call budget reached "
+                f"({self.settings.call_budget_monthly}/month)."
             )
         if state == "failed":
             detail = getattr(outcome.call, "detail", "") or "provider error"
@@ -629,9 +785,12 @@ class PersonalAssistant:
             }
 
         hits: list[Any] = []
+        chats = self._visible_chats(user_id)
         if self.search is not None:
             try:
-                hits = list(self.search.search(clean, None, max(int(limit), 1)))
+                hits = list(
+                    self.search.search(clean, chat_ids=chats, limit=max(int(limit), 1))
+                )
             except Exception:  # noqa: BLE001 - search failures degrade to empty
                 hits = []
 
@@ -647,7 +806,7 @@ class PersonalAssistant:
             seen.add(key)
             lines.append(self._render_hit(index, message))
 
-        for message in self._media_matches(clean, limit):
+        for message in self._media_matches(clean, limit, chats):
             key = (int(message.chat_id), int(message.message_id))
             if key in seen:
                 continue
@@ -662,28 +821,41 @@ class PersonalAssistant:
         reply = f"Matches for \u201c{clean}\u201d:\n\n{body}"
         return {"ok": True, "hits": hits, "lines": lines, "reply": reply}
 
-    def _render_hit(self, index: int, message: Message) -> str:
-        """Render one search hit as a numbered line with a link."""
+    def _render_hit(self, index: int, message: Message, username: str = "") -> str:
+        """Render one search hit as a numbered line with a link.
+
+        The link is only resolvable for public groups, so the caller may pass
+        the group's username; when it is omitted the stored username is looked
+        up from the database before falling back to the ``/c/`` form.
+        """
 
         excerpt = _excerpt(message.text) or "(no text)"
         entry = f"{index}. {excerpt}{_media_marker(message)}"
         date = str(message.date or "")
         if date:
             entry += f"\n   {date}"
-        link = message_link(message.chat_id, message.message_id)
+        if not username:
+            try:
+                stored = self.db.get_group_username(message.chat_id)
+            except Exception:  # noqa: BLE001 - links are best effort
+                stored = ""
+            username = stored if isinstance(stored, str) else ""
+        link = message_link(message.chat_id, message.message_id, username)
         if link:
             entry += f"\n   {link}"
         return entry
 
-    def _media_matches(self, query: str, limit: int) -> list[Message]:
-        """Return media messages whose file name, type or text match ``query``."""
+    def _media_matches(
+        self, query: str, limit: int, chats: Iterable[int]
+    ) -> list[Message]:
+        """Return matching media messages from the chats visible to the reader."""
 
         tokens = set(tokenize(query))
         if not tokens:
             return []
         try:
             candidates = self.db.list_messages_for_chats(
-                self._known_chats(), media_only=True
+                list(chats), media_only=True
             )
         except Exception:  # noqa: BLE001 - media search is an optional extra
             return []
@@ -703,20 +875,15 @@ class PersonalAssistant:
         matches.sort(key=lambda item: str(item.date or ""), reverse=True)
         return matches[: max(int(limit), 1)]
 
-    def _known_chats(self) -> list[int]:
-        """Return every chat id that has stored messages."""
+    def _visible_chats(self, user_id: int) -> list[int]:
+        """Return the chat ids ``user_id`` may read in a private chat.
 
-        try:
-            rows = self.db.query("SELECT DISTINCT chat_id FROM messages")
-        except Exception:  # noqa: BLE001 - an empty archive is fine
-            return []
-        chats: list[int] = []
-        for row in rows:
-            try:
-                chats.append(int(row["chat_id"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-        return chats
+        Private-chat search must never span every authorized group: a reader
+        gets their own private archive plus the groups in which they have
+        themselves posted. See :func:`~src.message_search.visible_chat_ids`.
+        """
+
+        return visible_chat_ids(self.db, user_id)
 
     # -- recap -------------------------------------------------------------
 
@@ -884,16 +1051,35 @@ class PersonalAssistant:
         if row is None or int(row.get("owner_user_id") or 0) != int(user_id):
             return {"ok": False, "reply": f"No task #{task_id} belongs to you."}
         self.db.update_assignment(int(task_id), status="done")
+        try:
+            self.db.cancel_pending_reminders(int(task_id))
+        except Exception:  # noqa: BLE001 - the task is done even if cleanup fails
+            logger.exception("Could not cancel reminders for task #%s", task_id)
         return {"ok": True, "reply": f"Task #{task_id} marked done."}
 
     # -- reminder loop -----------------------------------------------------
 
-    def tick(self, now: datetime | None = None) -> list[dict[str, Any]]:
+    def tick(
+        self, now: datetime | None = None, mark: bool = True
+    ) -> list[dict[str, Any]]:
         """Return notifications for every reminder that has come due.
 
-        Each due reminder is marked sent, so a repeated tick never sends the
-        same notification twice. An urgent task that has not been called about
-        yet triggers at most one escalation call, subject to the hourly limit.
+        Reminders of tasks that are already ``done`` or ``dismissed`` are
+        retired without being delivered: closing a task must never produce
+        another ping. An urgent task that has not been called about yet
+        triggers at most one escalation call, subject to the hourly limit.
+
+        Args:
+            now: Optional reference instant, mainly for tests.
+            mark: When ``True`` (the default) every delivered reminder is
+                flagged sent immediately, so a repeated tick never sends the
+                same notification twice. When ``False`` nothing is flagged and
+                the caller must later report successes through
+                :meth:`mark_delivered`; that keeps a failed Telegram send
+                retryable.
+
+        Returns:
+            One notification mapping per deliverable reminder.
         """
 
         reference = self._now(now)
@@ -914,10 +1100,15 @@ class PersonalAssistant:
             if not reminder_id or not user_id:
                 continue
 
-            try:
-                self.db.mark_reminder_sent(reminder_id)
-            except Exception:  # noqa: BLE001 - retried on the next tick
+            if str(row.get("status") or "") in CLOSED_STATUSES:
+                self._retire_reminder(reminder_id)
                 continue
+
+            if mark:
+                try:
+                    self.db.mark_reminder_sent(reminder_id)
+                except Exception:  # noqa: BLE001 - retried on the next tick
+                    continue
 
             title = str(row.get("title") or "").strip() or "Untitled task"
             lines = [f"Reminder: {title}"]
@@ -942,6 +1133,42 @@ class PersonalAssistant:
 
         return notifications
 
+    def _retire_reminder(self, reminder_id: int) -> None:
+        """Flag a reminder as no longer deliverable, logging any failure."""
+
+        try:
+            self.db.mark_reminder_sent(reminder_id)
+        except Exception:  # noqa: BLE001 - retried on the next tick
+            logger.exception("Could not retire reminder #%s", reminder_id)
+
+    def mark_delivered(self, reminder_ids: list[int]) -> int:
+        """Flag the reminders a caller really delivered and return the count.
+
+        Used together with ``tick(mark=False)`` so a failed send leaves the
+        reminder due for the next tick instead of dropping it silently.
+
+        Args:
+            reminder_ids: Identifiers of reminders that reached Telegram.
+
+        Returns:
+            How many rows were newly flagged as sent.
+        """
+
+        marked = 0
+        for raw in reminder_ids or []:
+            try:
+                reminder_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if reminder_id <= 0:
+                continue
+            try:
+                if self.db.mark_reminder_sent(reminder_id):
+                    marked += 1
+            except Exception:  # noqa: BLE001 - the caller still gets its count
+                logger.exception("Could not mark reminder #%s as sent", reminder_id)
+        return marked
+
     def _tick_call(
         self,
         assignment_id: int,
@@ -951,7 +1178,7 @@ class PersonalAssistant:
     ) -> None:
         """Escalate one due task by phone when it is still uncalled."""
 
-        if not self.calls.enabled():
+        if not self._dialing_configured():
             return
         try:
             task = self.db.get_assignment(assignment_id)
@@ -962,6 +1189,16 @@ class PersonalAssistant:
         if not int(task.get("urgent") or 0):
             return
 
+        destination = self._resolve_phone(user_id)["phone"]
+        if not destination:
+            # Remember the decision so the same phone-less task is not retried
+            # on every tick; the row also documents why no call happened.
+            if self._record_call_attempt(
+                assignment_id, user_id, reference, status="no_phone", provider=""
+            ):
+                call_used.add(assignment_id)
+            return
+
         since = _iso(reference - timedelta(hours=CALL_WINDOW_HOURS))
         try:
             recent = int(self.db.count_recent_calls(user_id, since))
@@ -970,18 +1207,110 @@ class PersonalAssistant:
         if recent >= max(int(self.settings.call_rate_limit_per_hour or 0), 0):
             return
 
+        if self._budget_exhausted(user_id, reference):
+            if self._record_call_attempt(
+                assignment_id,
+                user_id,
+                reference,
+                status="budget_exceeded",
+                provider="",
+            ):
+                call_used.add(assignment_id)
+            return
+
         try:
-            result = self.calls.place_call(
-                build_call_message(task), self.settings.owner_phone_number
+            result = self._dial(destination).place_call(
+                build_call_message(task), destination
             )
         except Exception:  # noqa: BLE001 - a failed call must not stop reminders
+            logger.exception("Call escalation for assignment #%s failed", assignment_id)
+            self._record_call_attempt(
+                assignment_id, user_id, reference, status="failed", provider="twilio"
+            )
             return
-        if getattr(result, "placed", False):
+
+        status = "placed" if getattr(result, "placed", False) else "failed"
+        if str(getattr(result, "provider", "") or "") == "dry-run":
+            status = "dry_run"
+        if status in {"placed", "dry_run"}:
             call_used.add(assignment_id)
+        self._record_call_attempt(
+            assignment_id,
+            user_id,
+            reference,
+            status=status,
+            provider=str(getattr(result, "provider", "") or "twilio"),
+            call_sid=str(getattr(result, "call_sid", "") or ""),
+        )
+        if status == "dry_run":
+            # A simulated call never reaches the phone, but the attempt is still
+            # recorded on the assignment so the once-per-task rule survives a
+            # restart rather than re-trying the same dry-run on every tick.
+            try:
+                self.db.record_call_attempt(assignment_id, _iso(reference))
+            except Exception:  # noqa: BLE001 - reminders must keep flowing
+                logger.exception(
+                    "Could not record the call attempt for assignment #%s",
+                    assignment_id,
+                )
+
+    def _record_call_attempt(
+        self,
+        assignment_id: int,
+        user_id: int,
+        reference: datetime,
+        status: str = "placed",
+        provider: str = "",
+        call_sid: str = "",
+    ) -> bool:
+        """Log a call attempt in ``call_log`` and flag the assignment as called.
+
+        Args:
+            assignment_id: Task the attempt belongs to.
+            user_id: Owner whose number was (or was not) dialled.
+            reference: Instant the decision was made.
+            status: ``placed``, ``failed``, ``dry_run``, ``budget_exceeded`` or
+                ``no_phone``.
+            provider: Transport name, ``dry-run`` or empty.
+            call_sid: Provider call identifier when one was returned.
+
+        Returns:
+            ``True`` when the attempt was newly logged. A duplicate insert for
+            the same assignment is ignored by the unique index and returns
+            ``False``; storage failures are logged and also return ``False``
+            so reminders keep flowing.
+        """
+
+        logged = False
+        try:
+            logged = bool(
+                self.db.record_call(
+                    assignment_id,
+                    user_id,
+                    provider,
+                    call_sid,
+                    status,
+                    created_at=_iso(reference),
+                )
+            )
+        except IntegrityError:
+            # Another attempt won the race for this assignment: keep its row.
+            logged = False
+        except Exception:  # noqa: BLE001 - reminders must keep flowing
+            logger.exception(
+                "Could not log the call attempt for assignment #%s",
+                assignment_id,
+            )
+
+        if status == "placed":
             try:
                 self.db.record_call_attempt(assignment_id, _iso(reference))
             except Exception:  # noqa: BLE001 - bookkeeping is best effort
-                pass
+                logger.exception(
+                    "Could not record the call attempt for assignment #%s",
+                    assignment_id,
+                )
+        return logged
 
     # -- dispatch ----------------------------------------------------------
 
@@ -1029,6 +1358,8 @@ class PersonalAssistant:
             f"{BTN_SEARCH} - find a message, photo or file without scrolling\n"
             f"{BTN_SUMMARY} - recap the recent window and open tasks\n"
             f"{BTN_SCHEDULE} - add a deadline and get reminders\n\n"
+            "/today, /week and /month - digest the conversation with "
+            "counts, people and sources\n\n"
             f"Deadlines look like: {DEADLINE_HINTS}"
         )
 

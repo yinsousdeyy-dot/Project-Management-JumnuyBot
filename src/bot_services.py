@@ -16,21 +16,30 @@ Two invariants make this module safe in production and in tests:
   operation through :func:`asyncio.to_thread` while holding one
   :class:`threading.Lock`, so concurrent handlers never interleave writes on
   that connection and the event loop itself is never blocked.
+* **Network never waits on the database lock.** Bound methods of the
+  gateway/Twilio services are detected by :func:`_is_network` and routed to
+  :meth:`BotServices.call_net`, which runs the blocking call in a worker
+  thread *without* the database lock and under a bounded
+  ``settings.ai_timeout_seconds`` timeout. A slow model or a stalled phone
+  call therefore cannot stall search, reminders or storage for other chats.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from src.access_control import AccessController
+from src.ai_usage import UsageMeter
 from src.announcement_summary import AnnouncementSummarizer
 from src.assignment_manager import AssignmentManager, ReminderScheduler
 from src.call_escalation import CallEscalator
 from src.config import Database, Settings, load_settings
+from src.conversation_digest import ConversationDigest
 from src.group_connector import GroupConnector
 from src.message_ingestion import MessageIngestor
 from src.message_search import MessageSearch, TTLCache
@@ -38,7 +47,37 @@ from src.personal_assistant import PersonalAssistant
 from src.study_assistant import StudyAssistant
 from src.urgency import UrgencyAnalyzer
 
-__all__ = ["BotServices", "build_services"]
+__all__ = ["NETWORK_CALLABLES", "BotServices", "build_services"]
+
+#: Class names whose bound methods reach the outside world (Rayu gateway or
+#: Twilio) and must therefore never hold the shared database lock.
+NETWORK_CALLABLES: frozenset[str] = frozenset(
+    {
+        "AnnouncementSummarizer",
+        "UrgencyAnalyzer",
+        "StudyAssistant",
+        "CallEscalator",
+    }
+)
+
+#: Fallback AI timeout when settings do not carry ``ai_timeout_seconds``.
+DEFAULT_AI_TIMEOUT_SECONDS = 45
+
+logger = logging.getLogger(__name__)
+
+
+def _is_network(fn: Callable[..., Any]) -> bool:
+    """Return whether ``fn`` is a bound method of a network-capable service.
+
+    Detection is structural rather than an exact-function registry: it walks
+    the bound instance's MRO, so subclasses are recognised too and plain
+    functions or lambdas are never mistaken for network calls.
+    """
+
+    owner = getattr(fn, "__self__", None)
+    if owner is None:
+        return False
+    return any(klass.__name__ in NETWORK_CALLABLES for klass in type(owner).__mro__)
 
 
 @dataclass
@@ -52,7 +91,8 @@ class BotServices:
             message invalidates cached search results.
         search: Keyword/intent message search.
         ingestor: Telegram message ingestion with privacy and dedupe rules.
-        summarizer: Announcement summarizer used by ``/today``.
+        summarizer: Announcement summarizer used by ``/today`` and the digest.
+        digest: Period digest behind ``/today``, ``/week`` and ``/month``.
         groups: Group consent connector used by add/authorize/revoke flows.
         access: Admin and group-privacy gatekeeper.
         urgency: Urgency analyzer behind the urgent/important buttons.
@@ -61,6 +101,7 @@ class BotServices:
         reminders: Deadline reminder scheduler over the ``reminders`` table.
         assignments: Assignment detection, confirmation and completion.
         study: Lecture, exam-prep and group-project study assistant.
+        usage: AI usage meter recording calls and enforcing the daily quota.
         lock: Serializes blocking work submitted through :meth:`call`.
     """
 
@@ -78,10 +119,17 @@ class BotServices:
     reminders: ReminderScheduler | None = None
     assignments: AssignmentManager | None = None
     study: StudyAssistant | None = None
+    digest: ConversationDigest | None = None
+    usage: UsageMeter | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run blocking ``fn(*args, **kwargs)`` in a worker thread under a lock.
+
+        Bound methods of the AI/Twilio services (see :data:`NETWORK_CALLABLES`)
+        are transparently routed to :meth:`call_net`, so existing handler code
+        keeps one entry point while slow gateway calls no longer block database
+        work for other chats.
 
         The lock is acquired in a worker thread as well, so awaiting another
         coroutine never blocks the event loop while this call is in flight.
@@ -97,11 +145,50 @@ class BotServices:
             Whatever ``fn`` returns, propagated unchanged.
         """
 
+        if _is_network(fn):
+            return await self.call_net(fn, *args, **kwargs)
+
         await asyncio.to_thread(self.lock.acquire)
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
         finally:
             self.lock.release()
+
+    async def call_net(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a blocking network call in a worker thread without the lock.
+
+        The call is bounded by ``settings.ai_timeout_seconds`` (falling back to
+        :data:`DEFAULT_AI_TIMEOUT_SECONDS`). On timeout the worker thread is
+        abandoned rather than awaited -- ``requests`` cannot be interrupted --
+        the event is logged, and ``None`` is returned so the caller degrades to
+        its offline path.
+
+        Args:
+            fn: Synchronous callable performing network I/O.
+            *args: Positional arguments forwarded to ``fn``.
+            **kwargs: Keyword arguments forwarded to ``fn``.
+
+        Returns:
+            Whatever ``fn`` returns, or ``None`` when the timeout expired.
+        """
+
+        timeout = getattr(self.settings, "ai_timeout_seconds", None)
+        try:
+            seconds = float(timeout) if timeout else float(DEFAULT_AI_TIMEOUT_SECONDS)
+        except (TypeError, ValueError):
+            seconds = float(DEFAULT_AI_TIMEOUT_SECONDS)
+        if seconds <= 0:
+            seconds = float(DEFAULT_AI_TIMEOUT_SECONDS)
+        label = getattr(fn, "__qualname__", repr(fn))
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, *args, **kwargs), timeout=seconds
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "AI/network call %s exceeded %ss; falling back", label, seconds
+            )
+            return None
 
 
 def build_services(
@@ -141,10 +228,12 @@ def build_services(
     cache = TTLCache(resolved.cache_ttl_seconds)
     search = MessageSearch(database, cache, resolved.cache_ttl_seconds)
     ingestor = MessageIngestor(database, cache=cache)
-    summarizer = AnnouncementSummarizer(resolved, database, summarizer_client)
+    usage = UsageMeter(database, resolved)
+    summarizer = AnnouncementSummarizer(resolved, database, summarizer_client, usage=usage)
+    digest = ConversationDigest(database, resolved, summarizer)
     groups = GroupConnector(database, resolved)
     access = AccessController(resolved, database)
-    urgency = UrgencyAnalyzer(resolved, urgency_client)
+    urgency = UrgencyAnalyzer(resolved, urgency_client, usage=usage)
     calls = CallEscalator(resolved, call_transport)
     assistant = PersonalAssistant(
         resolved,
@@ -156,7 +245,7 @@ def build_services(
     )
     reminders = ReminderScheduler(database, resolved)
     assignments = AssignmentManager(database, resolved, scheduler=reminders)
-    study = StudyAssistant(database, resolved, client=summarizer_client)
+    study = StudyAssistant(database, resolved, client=summarizer_client, usage=usage)
 
     return BotServices(
         settings=resolved,
@@ -165,6 +254,7 @@ def build_services(
         search=search,
         ingestor=ingestor,
         summarizer=summarizer,
+        digest=digest,
         groups=groups,
         access=access,
         urgency=urgency,
@@ -173,4 +263,5 @@ def build_services(
         reminders=reminders,
         assignments=assignments,
         study=study,
+        usage=usage,
     )

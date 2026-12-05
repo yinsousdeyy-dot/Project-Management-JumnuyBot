@@ -24,7 +24,7 @@ from telegram import (
     User,
 )
 
-from src import bot_handlers
+from src import automation_handlers, bot_handlers, follow_up_handlers
 from src.bot_services import build_services
 from src.config import Database, Settings
 from src.personal_assistant import (
@@ -883,7 +883,12 @@ def test_register_handlers_schedules_job_only_with_a_queue() -> None:
 
     with_queue = WithQueue()
     bot_handlers.register_handlers(with_queue)
-    assert with_queue.job_queue.calls == [(bot_handlers.reminder_tick, 60, 10)]
+    assert with_queue.job_queue.calls == [
+        (bot_handlers.reminder_tick, 60, 10),
+        (follow_up_handlers.followup_tick, 300, 20),
+        (automation_handlers.automation_tick, 300, 30),
+        (bot_handlers.retention_tick, 86400, 600),
+    ]
 
     class WithoutQueue:
         def __init__(self) -> None:

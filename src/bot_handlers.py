@@ -23,7 +23,10 @@ from __future__ import annotations
 import logging
 import re
 import warnings
-from typing import TYPE_CHECKING, Any, Iterable
+from datetime import datetime, timezone
+from html import escape
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import (
     InlineKeyboardButton,
@@ -42,6 +45,24 @@ from telegram.ext import (
     filters,
 )
 
+from src.automation_handlers import (
+    AUTOMATION_CALLBACK_PATTERN,
+    automation_tick,
+    cmd_automation,
+    cmd_automations,
+    on_automation_action,
+    on_automation_group_message,
+)
+from src.call_me import handle_callme, handle_stopcalls, handle_verify
+from src.conversation_digest import parse_period
+from src.follow_up_handlers import (
+    FOLLOWUP_PATTERN,
+    followup_tick,
+    note_group_activity,
+    on_followup_action,
+    on_followup_text,
+)
+from src.payment_handlers import cmd_pricing, cmd_subscribe
 from src.personal_assistant import (
     BTN_IMPORTANT,
     BTN_SCHEDULE,
@@ -58,6 +79,7 @@ from src.personal_assistant import (
     pop_pending,
     set_pending,
 )
+from src.retention import ensure_policy, retention_tick
 from src.source_references import message_link, render_sources
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
@@ -69,23 +91,32 @@ __all__ = [
     "chunk_text",
     "cmd_assign",
     "cmd_assignments",
+    "cmd_callme",
     "cmd_confirm",
     "cmd_decisions",
     "cmd_explain",
     "cmd_flashcards",
+    "cmd_month",
     "cmd_mytasks",
     "cmd_quiz",
     "cmd_remind",
+    "cmd_stopcalls",
+    "cmd_today",
+    "cmd_verify",
+    "cmd_week",
     "is_addressed_to_bot",
     "main_menu_keyboard",
     "on_approve",
     "on_document",
+    "on_edited_message",
     "on_error",
     "on_group_text",
     "on_my_chat_member",
     "on_private_message",
+    "on_purge_action",
     "register_handlers",
     "reminder_tick",
+    "retention_tick",
 ]
 
 logger = logging.getLogger(__name__)
@@ -101,6 +132,39 @@ _APPROVE_PATTERN = r"^approve:-?\d+$"
 #: Parsing variant with a capture group for the chat id.
 _APPROVE_PARSE_RE = re.compile(r"^approve:(-?\d+)$")
 
+#: Callback pattern emitted by the deadline-confirmation keyboard.
+_TASK_PATTERN = r"^task:(?:confirm|edit|dismiss):-?\d+$"
+#: Parsing variant with capture groups for the action and assignment id.
+_TASK_PARSE_RE = re.compile(r"^task:(confirm|edit|dismiss):(-?\d+)$")
+
+#: Callback pattern emitted by the purge confirmation keyboard.
+_PURGE_PATTERN = r"^purge:(?:me|cancel)$"
+#: Parsing variant with a capture group for the chosen action.
+_PURGE_PARSE_RE = re.compile(r"^purge:(me|cancel)$")
+
+#: Group messages older than this many seconds are history: never ping for them.
+_DEADLINE_PING_WINDOW_SECONDS = 10 * 60
+
+#: Period phrase a natural-language digest request may name.
+_DIGEST_PERIOD = (
+    r"(?:\d{1,3}\s*(?:days?|weeks?)|today|yesterday|"
+    r"(?:this|last)\s+(?:week|month)|week|month|all(?:\s+time)?)"
+)
+
+#: Noun a digest request is built around.
+_DIGEST_NOUN = r"(?:conversation|discussion|chat|summary|recap|digest)"
+
+#: Matches "conversation of today", "today's summary", "summary for this week".
+_DIGEST_PATTERN = re.compile(
+    rf"\b{_DIGEST_NOUN}\b\s+(?:of|for|from)\s+(?:the\s+|last\s+|past\s+)?"
+    rf"{_DIGEST_PERIOD}\b"
+    rf"|\b{_DIGEST_PERIOD}(?:['\u2019]s|s['\u2019])?\s+{_DIGEST_NOUN}\b",
+    re.IGNORECASE,
+)
+
+#: Extracts the period phrase (``today``, ``this week``, ``3 days``) itself.
+_DIGEST_PERIOD_RE = re.compile(rf"\b{_DIGEST_PERIOD}\b", re.IGNORECASE)
+
 #: Telegram native command menu entries registered via ``set_my_commands``.
 BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("start", "Start the bot or request group consent"),
@@ -108,6 +172,8 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("help", "Show all available commands"),
     ("ask", "Search class messages with cited links"),
     ("today", "Summarize today's announcements"),
+    ("week", "Summarize this week's conversation"),
+    ("month", "Summarize this month's conversation"),
     ("urgent", "Triage a task and escalate critical ones"),
     ("important", "Store a task that matters"),
     ("search", "Find stored messages, photos and files"),
@@ -124,8 +190,12 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("decisions", "Summarize team meeting decisions"),
     ("assign", "Assign a task to a team member"),
     ("mytasks", "List tasks assigned to you"),
+    ("callme", "Add a phone number for critical-task calls"),
+    ("verify", "Confirm the code sent by /callme"),
+    ("stopcalls", "Remove your phone number and stop calls"),
     ("authorize", "Admin: authorize this group"),
     ("revoke", "Admin: revoke group authorization"),
+    ("purge", "Delete stored messages older than the retention window"),
 )
 
 #: Statuses that mean the bot is now a (usable) member of the chat.
@@ -142,7 +212,9 @@ WELCOME_TEXT = (
     "announcements.\n\n"
     "Commands:\n"
     "/ask <question> - search class messages\n"
-    "/today - summarize today's announcements\n"
+    "/today [period] - summarize today's announcements\n"
+    "/week [period] - summarize this week's conversation\n"
+    "/month [period] - summarize this month's conversation\n"
     "/assignments - list detected or confirmed deadlines\n"
     "/confirm <id> - confirm a candidate deadline and schedule a reminder\n"
     "/done <id> - mark an assignment as completed\n"
@@ -155,7 +227,9 @@ WELCOME_TEXT = (
 HELP_TEXT = (
     "JumnuyBot help\n\n"
     "/ask <question> - search stored class messages and get cited links\n"
-    "/today - summarize today's announcements with sources\n"
+    "/today [period] - summarize today's announcements with sources\n"
+    "/week [period] - this week's conversation digest\n"
+    "/month [period] - this month's conversation digest\n"
     "/assignments [status] - list tracked assignments and deadlines\n"
     "/confirm <id> - confirm a detected deadline and set a reminder\n"
     "/done <id> - mark an assignment as done\n"
@@ -164,6 +238,8 @@ HELP_TEXT = (
     "/quiz [topic] | /flashcards [topic] - exam practice\n"
     "/decisions | /assign <id> [user_id] | /mytasks - group project tracking\n"
     "/help - show this help\n\n"
+    "Digests cover messages, people, files, photos, media, links and top "
+    "topics; add a period such as /today 3 days or /week last week.\n\n"
     "In a group, mention me (@{username}) or reply to one of my messages to "
     "ask a question. Groups must be authorized by an admin first. "
     "/authorize and /revoke are admin-only."
@@ -186,6 +262,24 @@ UNCERTAINTY_NOTE = (
     "Note: some announcements may conflict, so this summary may be "
     "uncertain. Please verify against the linked messages."
 )
+
+PURGE_GROUP_ADMIN_ONLY = (
+    "Only a group administrator can purge this group's stored messages."
+)
+
+PURGE_CONFIRM_PRIVATE = (
+    "This deletes your entire private archive: stored messages, the tasks "
+    "created from them and their reminders. This cannot be undone.\n\n"
+    "Delete everything now?"
+)
+
+PURGE_CANCELLED = "Purge cancelled. Nothing was deleted."
+
+PURGE_DONE = "Your archive has been purged."
+
+PURGE_UNAVAILABLE = "Purging is unavailable right now. Please try again later."
+
+PURGE_NOT_YOURS = "Only the owner of this archive can confirm its purge."
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +455,54 @@ def _approve_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _purge_keyboard() -> InlineKeyboardMarkup:
+    """Build the confirm/cancel keyboard shown before a private purge."""
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Delete everything", callback_data="purge:me"),
+                InlineKeyboardButton("Cancel", callback_data="purge:cancel"),
+            ]
+        ]
+    )
+
+
+async def _can_purge(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, services: "BotServices"
+) -> bool:
+    """Return whether the sender may purge this group's shared history.
+
+    Either a configured bot administrator or a Telegram group administrator is
+    accepted; everyone else is refused. This mirrors the authorize/revoke gate
+    but never *replies* itself, so the caller decides the wording.
+    """
+
+    user_id = _sender_id(update)
+    if services.access.is_admin(user_id):
+        return True
+    return await _is_chat_admin(update, context)
+
+
+def _purge_summary(result: dict[str, Any], keep_days: int | None) -> str:
+    """Render what a purge actually deleted as a short factual report."""
+
+    messages = int(result.get("messages") or 0)
+    assignments = int(result.get("assignments") or 0)
+    reminders = int(result.get("reminders") or 0)
+    if not (messages or assignments or reminders):
+        if keep_days is None:
+            return "Nothing to purge: nothing is stored."
+        return f"Nothing to purge: no stored messages older than {keep_days} days."
+    body = (
+        f"Purged {messages} stored message(s), {assignments} task(s) and "
+        f"{reminders} reminder(s)."
+    )
+    if keep_days is not None:
+        body += f"\nKept: messages from the last {keep_days} days."
+    return body
+
+
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     """Build the persistent assistant keyboard shown in private chats.
 
@@ -500,8 +642,16 @@ def _ingest_payload(update: Update) -> dict[str, Any]:
     }
 
 
-def _format_hits(hits: Iterable[Any]) -> str:
-    """Render ranked search hits as numbered lines with links and excerpts."""
+def _format_hits(hits: Iterable[Any], username_lookup: Any = None) -> str:
+    """Render ranked search hits as numbered lines with links and excerpts.
+
+    Args:
+        hits: Search hits exposing ``message`` with ``chat_id``/``message_id``.
+        username_lookup: Optional ``chat_id -> str`` callable resolving a group's
+            public username so links are ``t.me/<username>/<id>`` instead of the
+            unresolvable ``/c/`` form. Omitted, output is the historical
+            best-effort ``/c/`` link.
+    """
 
     lines: list[str] = []
     for index, hit in enumerate(hits, start=1):
@@ -510,9 +660,16 @@ def _format_hits(hits: Iterable[Any]) -> str:
             continue
         excerpt = _excerpt(getattr(message, "text", "")) or "(no text)"
         date = str(getattr(message, "date", "") or "")
-        link = message_link(
-            getattr(message, "chat_id", 0), getattr(message, "message_id", 0)
-        )
+        chat_id = getattr(message, "chat_id", 0)
+        username = ""
+        if callable(username_lookup):
+            try:
+                raw = username_lookup(chat_id)
+            except Exception:  # noqa: BLE001 - links are best effort
+                raw = ""
+            if isinstance(raw, str):
+                username = raw
+        link = message_link(chat_id, getattr(message, "message_id", 0), username)
         entry = f"{index}. {excerpt}"
         if date:
             entry += f" ({date})"
@@ -532,6 +689,21 @@ def _strip_mention(text: str, services: "BotServices") -> str:
         rf"@{re.escape(username)}\b", " ", text or "", flags=re.IGNORECASE
     )
     return " ".join(cleaned.split()).strip()
+
+
+def _digest_period(text: str) -> str | None:
+    """Return the period phrase of a natural-language digest request.
+
+    ``"conversation of today"`` and ``"today's summary"`` yield ``"today"``.
+    Text that only mentions a period or only mentions a digest noun is not a
+    request, so it returns ``None`` and normal routing carries on.
+    """
+
+    clean = " ".join((text or "").split())
+    if not clean or _DIGEST_PATTERN.search(clean) is None:
+        return None
+    match = _DIGEST_PERIOD_RE.search(clean)
+    return match.group(0) if match is not None else "today"
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +807,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     result = await services.call(
         services.groups.on_bot_added, chat_id, title, _sender_id(update) or 0
     )
+    group_username = (getattr(chat, "username", "") or "").strip()
+    if group_username:
+        await services.call(services.db.set_group_username, chat_id, group_username)
     if result.get("status") == "consent_required":
         await context.bot.send_message(
             chat_id=chat_id,
@@ -685,6 +860,9 @@ async def on_my_chat_member(
     title = getattr(chat, "title", "") or ""
 
     result = await services.call(services.groups.on_bot_added, chat_id, title, actor_id)
+    group_username = (getattr(chat, "username", "") or "").strip()
+    if group_username:
+        await services.call(services.db.set_group_username, chat_id, group_username)
     message = str(result.get("message", ""))
     if result.get("status") == "consent_required":
         await context.bot.send_message(
@@ -724,6 +902,21 @@ async def on_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     chat_id = int(match.group(1))
+    # The callback data is attacker-controlled (a client can send any
+    # ``approve:<id>`` payload), so it must never authorize a chat other than
+    # the one the button actually lives in. Bind to the effective chat and keep
+    # the parsed id only as a fallback when the update carries no chat.
+    effective_chat = getattr(update, "effective_chat", None)
+    effective_chat_id = getattr(effective_chat, "id", None)
+    if isinstance(effective_chat_id, int) and effective_chat_id != chat_id:
+        logger.warning(
+            "Approve callback chat mismatch: callback data says %s, "
+            "effective chat is %s; using the effective chat",
+            chat_id,
+            effective_chat_id,
+        )
+        chat_id = effective_chat_id
+
     actor = getattr(query, "from_user", None)
     actor_id = getattr(actor, "id", 0) or 0
 
@@ -775,7 +968,95 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         _sender_id(update),
         actor_is_group_admin=is_group_admin,
     )
+    if result.get("ok"):
+        # Stored rows are kept on revoke (documented behaviour), but the group
+        # now has a purge horizon so the archive cannot outlive consent forever.
+        policy = ensure_policy(services)
+        if policy is not None:
+            await services.call(policy.mark_revoked, chat_id)
     await _reply(context, chat_id, str(result.get("message", "")))
+
+
+async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/purge``: delete expired content for this group or archive.
+
+    In a group only an administrator may purge, because the action destroys
+    shared history. In a private chat the archive belongs to the sender alone,
+    but deletion is irreversible, so it is confirmed through an inline button
+    instead of running immediately.
+    """
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None:
+        return
+    policy = ensure_policy(services)
+    if policy is None:  # pragma: no cover - build_services always provides a db
+        await _reply(context, chat_id, PURGE_UNAVAILABLE)
+        return
+
+    is_private = _chat_type(getattr(update, "effective_chat", None)) == "private"
+    if is_private:
+        if user_id is None:
+            return
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=PURGE_CONFIRM_PRIVATE,
+            reply_markup=_purge_keyboard(),
+        )
+        return
+
+    if not await _can_purge(update, context, services):
+        await _reply(context, chat_id, PURGE_GROUP_ADMIN_ONLY)
+        return
+
+    result = await services.call(policy.purge_group, chat_id)
+    await _reply(context, chat_id, _purge_summary(result, policy.retention_days()))
+
+
+async def on_purge_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the ``purge:me`` / ``purge:cancel`` confirmation buttons."""
+
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    match = _PURGE_PARSE_RE.match(getattr(query, "data", "") or "")
+    if match is None:
+        await query.answer()
+        return
+
+    action = match.group(1)
+    if action == "cancel":
+        await query.answer(text=PURGE_CANCELLED)
+        try:
+            await query.edit_message_text(PURGE_CANCELLED)
+        except Exception:  # pragma: no cover - best effort; message may be old
+            logger.debug("Could not edit the purge prompt")
+        return
+
+    services = _services(context)
+    policy = ensure_policy(services)
+    user_id = _sender_id(update)
+    if policy is None or user_id is None:  # pragma: no cover - defensive
+        await query.answer(text=PURGE_UNAVAILABLE, show_alert=True)
+        return
+
+    # Only the user who asked may confirm: a leaked callback id must not let
+    # someone else wipe an archive they do not own.
+    message = getattr(query, "message", None)
+    owner_id = _chat_id_of(message)
+    if owner_id is not None and owner_id != user_id:
+        await query.answer(text=PURGE_NOT_YOURS, show_alert=True)
+        return
+
+    result = await services.call(policy.purge_user_archive, user_id)
+    summary = _purge_summary(result, None)
+    await query.answer(text=PURGE_DONE)
+    try:
+        await query.edit_message_text(summary)
+    except Exception:  # pragma: no cover - best effort; message may be old
+        logger.debug("Could not edit the purge result")
 
 
 async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -803,8 +1084,233 @@ async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reply(context, chat_id, NO_MATCHES)
         return
 
-    body = f"Top matches for \u201c{query}\u201d:\n\n{_format_hits(hits)}"
+    body = (
+        f"Top matches for \u201c{query}\u201d:\n\n"
+        f"{_format_hits(hits, services.db.get_group_username)}"
+    )
     await _reply(context, chat_id, body)
+
+
+def _local_timezone(tz_name: str) -> ZoneInfo | timezone:
+    """Return a tzinfo for ``tz_name``, falling back to UTC when unknown."""
+
+    name = (tz_name or "").strip()
+    if not name or name.upper() == "UTC":
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone.utc
+
+
+def _parse_message_date(value: Any) -> datetime | None:
+    """Parse a Telegram/ISO message date into an aware UTC datetime."""
+
+    moment: datetime | None = None
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _due_label(due_date: Any, tz_name: str) -> str:
+    """Render a stored UTC due date in the configured local timezone."""
+
+    moment = _parse_message_date(due_date)
+    if moment is None:
+        return str(due_date or "unknown")
+    return moment.astimezone(_local_timezone(tz_name)).strftime("%a %d %b %Y %H:%M %Z")
+
+
+def _deadline_keyboard(assignment_id: int) -> InlineKeyboardMarkup:
+    """Build the confirm/edit/dismiss keyboard for one candidate deadline."""
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "\u2705 Confirm", callback_data=f"task:confirm:{int(assignment_id)}"
+                ),
+                InlineKeyboardButton(
+                    "\u270f\ufe0f Edit", callback_data=f"task:edit:{int(assignment_id)}"
+                ),
+                InlineKeyboardButton(
+                    "\u274c Dismiss", callback_data=f"task:dismiss:{int(assignment_id)}"
+                ),
+            ]
+        ]
+    )
+
+
+def _deadline_prompt(row: dict[str, Any], tz_name: str) -> str:
+    """Render one candidate deadline prompt (HTML, under Telegram's limit)."""
+
+    title = escape(" ".join(str(row.get("title") or "").split()))[:200] or "(untitled)"
+    due = escape(_due_label(row.get("due_date"), tz_name))
+    return (
+        "\u26a0\ufe0f <b>Possible deadline detected</b>\n"
+        f"<b>{title}</b>\n"
+        f"Due: {due}\n"
+        f"#{row.get('id')} \u2014 confirm, edit or dismiss below."
+    )
+
+
+async def _notify_deadline_candidates(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    chat_id: int,
+    stored: Any,
+) -> None:
+    """Record deadlines from a freshly stored group message and prompt for them.
+
+    Detection runs only for authorized groups and only for messages this call
+    actually stored, so a duplicate update produces no rows and no prompt.
+    Prompts are further limited to messages Telegram delivered within the last
+    :data:`_DEADLINE_PING_WINDOW_SECONDS`; older history is still recorded but
+    never pinged, which keeps a backfill from flooding the group.
+    """
+
+    assignments = getattr(services, "assignments", None)
+    if assignments is None or stored is None:
+        return
+    if not await services.call(services.access.is_authorized_group, chat_id):
+        return
+
+    created = await services.call(assignments.detect_from_message, stored)
+    if not created:
+        return
+
+    sent_at = _parse_message_date(getattr(stored, "date", None))
+    if sent_at is not None:
+        age = (datetime.now(timezone.utc) - sent_at).total_seconds()
+        if age > _DEADLINE_PING_WINDOW_SECONDS:
+            return
+
+    tz_name = getattr(services.settings, "default_timezone", "UTC") or "UTC"
+    for row in created:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=_deadline_prompt(row, tz_name),
+                parse_mode="HTML",
+                reply_markup=_deadline_keyboard(int(row["id"])),
+            )
+        except Exception:  # pragma: no cover - a prompt is best effort
+            logger.debug(
+                "Could not send the deadline prompt for assignment %s", row.get("id")
+            )
+
+
+def _alert_text(text: str, limit: int = 200) -> str:
+    """Clamp an inline-keyboard alert to Telegram's 200-character limit."""
+
+    clean = " ".join((text or "").split()) or "Done."
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 3].rstrip() + "..."
+
+
+async def on_task_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the confirm/edit/dismiss buttons of a detected deadline."""
+
+    services = _services(context)
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+
+    match = _TASK_PARSE_RE.match(getattr(query, "data", "") or "")
+    if match is None:
+        await query.answer()
+        return
+
+    action = match.group(1)
+    assignment_id = int(match.group(2))
+    actor_id = _sender_id(update)
+    chat_id = _chat_id_of(update)
+
+    if action == "edit":
+        await query.answer(
+            f"Reply to the original message with the new due date, "
+            f"e.g. /remind {assignment_id} or /schedule ...",
+            show_alert=True,
+        )
+        return
+
+    manager = getattr(services, "assignments", None)
+    if manager is None:  # pragma: no cover - build_services always wires one
+        await query.answer("Deadline tracking is unavailable.", show_alert=True)
+        return
+
+    handler = manager.confirm_task if action == "confirm" else manager.dismiss_task
+    try:
+        ok, message = await services.call(handler, assignment_id, actor_id, chat_id)
+    except Exception:  # noqa: BLE001 - a stuck spinner is worse than an alert
+        logger.exception(
+            "Could not %s assignment #%s", action, assignment_id
+        )
+        await query.answer(
+            "That deadline could not be updated. Please try again later.",
+            show_alert=True,
+        )
+        return
+    await query.answer(text=_alert_text(message), show_alert=not ok)
+
+    status = "confirmed \u2705" if action == "confirm" else "dismissed \u274c"
+    if not ok:
+        return
+
+    original = getattr(query.message, "text", "") or ""
+    resolution = f"{status} by user {actor_id or 'unknown'}.\n{message}"
+    body = f"{original}\n\n{resolution}"
+    if len(body) > CHAT_MESSAGE_LIMIT:
+        body = body[: CHAT_MESSAGE_LIMIT - 3].rstrip() + "..."
+    try:
+        # An empty inline keyboard is what actually removes the old buttons;
+        # omitting ``reply_markup`` would keep them.
+        await query.edit_message_text(body, reply_markup=InlineKeyboardMarkup([]))
+    except Exception:  # pragma: no cover - best effort; message may be old
+        logger.debug(
+            "Could not edit the deadline prompt for assignment %s", assignment_id
+        )
+
+
+async def on_edited_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Sync a Telegram message edit onto the stored archive.
+
+    Registered with ``filters.UpdateType.EDITED_MESSAGE`` immediately before
+    the private handler, so an edit is never mistaken for a new message. The
+    handler is deliberately silent: editing a message is not a question, so no
+    reply is sent. Unauthorized groups are a no-op because
+    :meth:`~src.message_ingestion.MessageIngestor.apply_edit` refuses them
+    without touching storage.
+    """
+
+    services = _services(context)
+    if getattr(update, "edited_message", None) is None:
+        return
+    payload = _ingest_payload(update)
+    try:
+        await services.call(services.ingestor.apply_edit, payload)
+    except Exception:  # noqa: BLE001 - an edit must never break the update loop
+        logger.exception("Could not sync an edited message")
 
 
 async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -822,7 +1328,12 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # Privacy rule: ingestion itself refuses unauthorized groups, but we always
     # offer the message so an authorized group never misses an update.
     payload = _ingest_payload(update)
-    await services.call(services.ingestor.ingest_telegram_message, payload)
+    stored = await services.call(services.ingestor.ingest_telegram_message, payload)
+    if not bool(getattr(getattr(message, "from_user", None), "is_bot", False)):
+        await _notify_deadline_candidates(context, services, chat_id, stored)
+        # A post after the source message is the only observable reply signal
+        # outside the explicit button; it closes the user's own follow-ups.
+        await note_group_activity(update, context)
 
     if not is_addressed_to_bot(update, services.settings):
         return
@@ -840,17 +1351,56 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _reply(context, chat_id, reason)
         return
 
+    period = _digest_period(query)
+    digest = getattr(services, "digest", None)
+    if period is not None and digest is not None:
+        result = await services.call(digest.digest, [chat_id], period)
+        result = result or {}
+        await _reply(
+            context,
+            chat_id,
+            _with_uncertainty_note(str(result.get("reply") or ""), result),
+        )
+        return
+
     hits = await services.call(services.search.search, query, chat_id, 10)
     if not hits:
         await _reply(context, chat_id, NO_MATCHES)
         return
 
-    body = f"Top matches for \u201c{query}\u201d:\n\n{_format_hits(hits)}"
+    body = (
+        f"Top matches for \u201c{query}\u201d:\n\n"
+        f"{_format_hits(hits, services.db.get_group_username)}"
+    )
     await _reply(context, chat_id, body)
 
 
-async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle ``/today``: today's summary, cited sources and uncertainty note."""
+def _digest_query(args: list[str] | None, default: str, tz_name: str) -> str:
+    """Return the period query for a digest command.
+
+    Free-form arguments win when they name a period (``/week 2 weeks``);
+    otherwise the command's own period is used so the command always answers
+    the window it is named after.
+    """
+
+    query = " ".join(args or []).strip()
+    if not query:
+        return default
+    return query if parse_period(query, tz_name=tz_name) is not None else default
+
+
+def _with_uncertainty_note(text: str, result: dict[str, Any]) -> str:
+    """Append the shared uncertainty note when the digest reports conflicts."""
+
+    if not result.get("uncertain") or UNCERTAINTY_NOTE in text:
+        return text
+    return f"{text}\n\n{UNCERTAINTY_NOTE}".strip()
+
+
+async def _send_digest(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, period: str
+) -> None:
+    """Answer one digest command or request for ``period``."""
 
     services = _services(context)
     chat_id = _chat_id_of(update)
@@ -864,17 +1414,47 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reply(context, chat_id, reason)
         return
 
-    result = await services.call(services.summarizer.summarize_today, chat_id)
+    tz_name = getattr(services.settings, "default_timezone", "UTC") or "UTC"
+    query = _digest_query(context.args, period, tz_name)
+
+    digest = getattr(services, "digest", None)
+    if digest is None:  # pragma: no cover - build_services always wires one
+        if period != "today":
+            await _reply(context, chat_id, f"The {period} digest is unavailable.")
+            return
+        result = await services.call(services.summarizer.summarize_today, chat_id)
+    else:
+        result = await services.call(digest.digest, [chat_id], query)
     result = result or {}
 
-    text = str(result.get("summary") or "")
-    rendered_sources = render_sources(result.get("sources") or [])
-    if rendered_sources:
-        text = f"{text}\n\nSources:\n{rendered_sources}".strip()
-    if result.get("uncertain"):
-        text = f"{text}\n\n{UNCERTAINTY_NOTE}".strip()
+    if digest is not None:
+        text = _with_uncertainty_note(str(result.get("reply") or ""), result)
+    else:  # pragma: no cover - legacy summarizer rendering, see above
+        text = str(result.get("summary") or "")
+        rendered_sources = render_sources(result.get("sources") or [])
+        if rendered_sources:
+            text = f"{text}\n\nSources:\n{rendered_sources}".strip()
+        text = _with_uncertainty_note(text, result)
 
     await _reply(context, chat_id, text)
+
+
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/today [period]``: the conversation digest for today."""
+
+    await _send_digest(update, context, "today")
+
+
+async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/week [period]``: the conversation digest for this week."""
+
+    await _send_digest(update, context, "week")
+
+
+async def cmd_month(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/month [period]``: the conversation digest for this month."""
+
+    await _send_digest(update, context, "month")
 
 
 # ---------------------------------------------------------------------------
@@ -1044,6 +1624,19 @@ async def on_private_message(
         await _send_assistant_reply(context, chat_id, _menu_hint())
         return
 
+    period = _digest_period(text)
+    digest = getattr(services, "digest", None)
+    if period is not None and digest is not None:
+        # The private archive lives under the user's own chat id.
+        result = await services.call(digest.digest, [chat_id], period)
+        result = result or {}
+        await _send_assistant_reply(
+            context,
+            chat_id,
+            _with_uncertainty_note(str(result.get("reply") or ""), result),
+        )
+        return
+
     lowered = text.lower()
     if text.endswith("?") or lowered.split()[0] in {
         "ask",
@@ -1196,26 +1789,54 @@ async def reminder_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     if services is None or getattr(services, "assistant", None) is None:
         return
 
+    assistant = services.assistant
     try:
-        notifications = await services.call(services.assistant.tick)
+        # Nothing is flagged sent yet: a reminder is only retired once Telegram
+        # accepted the whole message, so a send failure stays retryable.
+        notifications = await services.call(assistant.tick, mark=False)
     except Exception:  # noqa: BLE001 - the loop must survive a bad tick
         logger.exception("Reminder tick failed")
         return
 
+    delivered: list[int] = []
     for notification in notifications or []:
         chat_id = notification.get("chat_id")
         text = str(notification.get("text") or "")
         if not chat_id or not text:
             continue
+        sent_ok = True
         for chunk in chunk_text(text):
             try:
                 await context.bot.send_message(chat_id=chat_id, text=chunk)
             except Exception:  # pragma: no cover - the user may block the bot
+                sent_ok = False
                 logger.debug("Could not deliver a reminder to chat %s", chat_id)
+                break
+        if sent_ok:
+            try:
+                delivered.append(int(notification.get("reminder_id") or 0))
+            except (TypeError, ValueError):
+                continue
+
+    if delivered:
+        try:
+            await services.call(assistant.mark_delivered, delivered)
+        except Exception:  # noqa: BLE001 - a retry next tick is acceptable
+            logger.exception("Could not mark %d reminders as delivered", len(delivered))
 
 
-def _format_assignments(rows: Iterable[dict[str, Any]]) -> str:
-    """Render assignment rows as numbered lines with status and source link."""
+def _format_assignments(
+    rows: Iterable[dict[str, Any]],
+    username_lookup: Callable[[int], str] | None = None,
+) -> str:
+    """Render assignment rows as numbered lines with status and source link.
+
+    Args:
+        rows: Assignment rows with ``source_chat_id``/``source_message_id``.
+        username_lookup: Optional ``chat_id -> str`` callable resolving a group's
+            public username so source links are ``t.me/<username>/<id>`` instead
+            of the unresolvable ``/c/`` form. Omitted, output is unchanged.
+    """
 
     lines: list[str] = []
     for row in rows:
@@ -1227,7 +1848,15 @@ def _format_assignments(rows: Iterable[dict[str, Any]]) -> str:
         src_chat = row.get("source_chat_id")
         src_msg = row.get("source_message_id")
         if src_chat and src_msg:
-            link = message_link(src_chat, src_msg)
+            username = ""
+            if callable(username_lookup):
+                try:
+                    raw = username_lookup(src_chat)
+                except Exception:  # noqa: BLE001 - links are best effort
+                    raw = ""
+                if isinstance(raw, str):
+                    username = raw
+            link = message_link(src_chat, src_msg, username)
             if link:
                 line += f"\n{link}"
         lines.append(line)
@@ -1239,6 +1868,7 @@ async def cmd_assignments(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     services = _services(context)
     chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
     if chat_id is None or services.assignments is None:
         return
 
@@ -1246,7 +1876,7 @@ async def cmd_assignments(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     is_private = _chat_type(chat) == "private"
     if not is_private:
         allowed, reason = await services.call(
-            services.access.check_query, _sender_id(update), chat_id
+            services.access.check_query, user_id, chat_id
         )
         if not allowed:
             await _reply(context, chat_id, reason)
@@ -1256,11 +1886,22 @@ async def cmd_assignments(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     status_filter = None if arg in {"", "all"} else arg
     scope_chat = None if is_private else chat_id
     rows = await services.call(services.assignments.list_tasks, scope_chat, status_filter)
+    if is_private:
+        # In a private chat ``scope_chat`` is None, which would list every
+        # group's tasks. Show only tasks the caller owns plus unscoped ones.
+        rows = [
+            row
+            for row in rows
+            if row.get("owner_user_id") == user_id or row.get("source_chat_id") is None
+        ]
     if not rows:
         await _reply(context, chat_id, "No tracked assignments found.")
         return
 
-    body = f"Tracked assignments:\n\n{_format_assignments(rows)}"
+    body = (
+        "Tracked assignments:\n\n"
+        f"{_format_assignments(rows, services.db.get_group_username)}"
+    )
     await _reply(context, chat_id, body)
 
 
@@ -1281,7 +1922,10 @@ async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _, message = await services.call(
-        services.assignments.confirm_task, assignment_id, _sender_id(update)
+        services.assignments.confirm_task,
+        assignment_id,
+        _sender_id(update),
+        chat_id,
     )
     await _reply(context, chat_id, message)
 
@@ -1335,7 +1979,12 @@ async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
 
     _, message = await services.call(
-        services.reminders.schedule_reminder, assignment_id, user_id, lead_override
+        services.reminders.schedule_reminder,
+        assignment_id,
+        user_id,
+        lead_override,
+        _sender_id(update),
+        chat_id,
     )
     await _reply(context, chat_id, message)
 
@@ -1389,7 +2038,12 @@ async def cmd_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     topic = " ".join(context.args or []).strip()
     scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
-    answer = await services.call(services.study.explain_concept, topic, scope_chat)
+    # In private chats chat_id is the user's own id, so it is a safe fallback
+    # when the update carries no effective_user: never fall back to unscoped.
+    owner = (_sender_id(update) or chat_id) if scope_chat is None else None
+    answer = await services.call(
+        services.study.explain_concept, topic, scope_chat, owner_user_id=owner
+    )
     await _reply(context, chat_id, answer)
 
 
@@ -1404,7 +2058,10 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     topic = " ".join(context.args or []).strip()
     scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
-    answer = await services.call(services.study.generate_quiz, topic, scope_chat)
+    owner = (_sender_id(update) or chat_id) if scope_chat is None else None
+    answer = await services.call(
+        services.study.generate_quiz, topic, scope_chat, owner_user_id=owner
+    )
     await _reply(context, chat_id, answer)
 
 
@@ -1419,7 +2076,10 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     topic = " ".join(context.args or []).strip()
     scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
-    answer = await services.call(services.study.generate_flashcards, topic, scope_chat)
+    owner = (_sender_id(update) or chat_id) if scope_chat is None else None
+    answer = await services.call(
+        services.study.generate_flashcards, topic, scope_chat, owner_user_id=owner
+    )
     await _reply(context, chat_id, answer)
 
 
@@ -1468,7 +2128,13 @@ async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if target_user is None:
         await _reply(context, chat_id, "Could not determine target user id.")
         return
-    _, msg = await services.call(services.study.assign_owner, assignment_id, target_user)
+    _, msg = await services.call(
+        services.study.assign_owner,
+        assignment_id,
+        target_user,
+        _sender_id(update),
+        chat_id,
+    )
     await _reply(context, chat_id, msg)
 
 
@@ -1484,7 +2150,67 @@ async def cmd_mytasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not rows:
         await _reply(context, chat_id, "You have no assigned tasks.")
         return
-    await _reply(context, chat_id, f"Your assigned tasks:\n\n{_format_assignments(rows)}")
+    body = (
+        "Your assigned tasks:\n\n"
+        f"{_format_assignments(rows, services.db.get_group_username)}"
+    )
+    await _reply(context, chat_id, body)
+
+
+async def cmd_callme(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/callme <phone>``: store a number and send a verify code."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+
+    phone_text = " ".join(context.args or []).strip()
+    if not phone_text:
+        await _reply(
+            context,
+            chat_id,
+            "Usage: /callme <phone in E.164, e.g. +85512345678>\n"
+            "You will get a code to confirm with /verify <code>.",
+        )
+        return
+
+    result = await services.call(
+        handle_callme, user_id, phone_text, services.db, services.settings
+    )
+    await _reply(context, chat_id, str(result.get("reply") or "Could not save that number."))
+
+
+async def cmd_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/verify <code>``: confirm the number saved by ``/callme``."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+
+    code = " ".join(context.args or []).strip()
+    if not code:
+        await _reply(context, chat_id, "Usage: /verify <code from /callme>")
+        return
+
+    result = await services.call(handle_verify, user_id, code, services.db)
+    await _reply(context, chat_id, str(result.get("reply") or "Could not verify."))
+
+
+async def cmd_stopcalls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/stopcalls``: forget the caller's number and pending code."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+
+    result = await services.call(handle_stopcalls, user_id, services.db)
+    await _reply(context, chat_id, str(result.get("reply") or "Calls already off."))
 
 
 async def on_error(update: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1520,8 +2246,11 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("ask", cmd_ask))
     app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler("week", cmd_week))
+    app.add_handler(CommandHandler("month", cmd_month))
     app.add_handler(CommandHandler("authorize", cmd_authorize))
     app.add_handler(CommandHandler("revoke", cmd_revoke))
+    app.add_handler(CommandHandler("purge", cmd_purge))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("urgent", cmd_urgent))
     app.add_handler(CommandHandler("important", cmd_important))
@@ -1530,6 +2259,8 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("tasks", cmd_tasks))
     app.add_handler(CommandHandler(["assignments", "deadlines"], cmd_assignments))
+    app.add_handler(CommandHandler("automation", cmd_automation))
+    app.add_handler(CommandHandler("automations", cmd_automations))
     app.add_handler(CommandHandler("confirm", cmd_confirm))
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler("remind", cmd_remind))
@@ -1539,17 +2270,63 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("decisions", cmd_decisions))
     app.add_handler(CommandHandler("assign", cmd_assign))
     app.add_handler(CommandHandler("mytasks", cmd_mytasks))
+    app.add_handler(CommandHandler("callme", cmd_callme))
+    app.add_handler(CommandHandler("verify", cmd_verify))
+    app.add_handler(CommandHandler("stopcalls", cmd_stopcalls))
+    app.add_handler(CommandHandler("pricing", cmd_pricing))
+    app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
     app.add_handler(CallbackQueryHandler(on_approve, pattern=_APPROVE_PATTERN))
+    app.add_handler(CallbackQueryHandler(on_task_action, pattern=_TASK_PATTERN))
+    app.add_handler(CallbackQueryHandler(on_followup_action, pattern=FOLLOWUP_PATTERN))
+    app.add_handler(CallbackQueryHandler(on_purge_action, pattern=_PURGE_PATTERN))
+    app.add_handler(
+        CallbackQueryHandler(on_automation_action, pattern=AUTOMATION_CALLBACK_PATTERN)
+    )
+
+    # Event automations inspect group traffic before the normal group handlers.
+    # python-telegram-bot handles at most one handler per group, so this handler
+    # owns the group slot: it delegates text to ``on_group_text`` and documents
+    # to ``on_document`` exactly once, then returns. Registering it in a separate
+    # group would run both and double-ingest every group message.
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS
+            & ~filters.COMMAND
+            & ~filters.UpdateType.EDITED
+            & (filters.Document.ALL | filters.TEXT | filters.CAPTION),
+            on_automation_group_message,
+        )
+    )
 
     # Study-document uploads are handled outside private chats; the private
     # handler below already covers documents in one-to-one conversations.
     app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.GROUPS, on_document))
 
+    # Edits are routed before the private and group handlers: an edited message
+    # must update the archive instead of being ingested as a brand-new one.
+    app.add_handler(
+        MessageHandler(filters.UpdateType.EDITED_MESSAGE, on_edited_message)
+    )
+
     # Private chats carry the assistant keyboard, so they are routed before the
     # group handler: a private message must never be treated as group chatter.
+    #
+    # The follow-up intake sits in the same group and just before the private
+    # handler: python-telegram-bot runs at most one handler per group, so this
+    # handler sees the message first and, when no follow-up phrase is present,
+    # delegates to ``on_private_message``. A separate group would be evaluated
+    # *in addition* to group 0 and the private message would be handled twice.
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE
+            & (filters.TEXT | filters.FORWARDED)
+            & ~filters.COMMAND,
+            on_followup_text,
+        )
+    )
     app.add_handler(
         MessageHandler(
             filters.ChatType.PRIVATE
@@ -1568,6 +2345,7 @@ def register_handlers(app: Any) -> None:
     )
     app.add_error_handler(on_error)
     _register_reminder_job(app)
+    _register_retention_job(app)
 
 
 def _register_reminder_job(app: Any) -> None:
@@ -1595,3 +2373,36 @@ def _register_reminder_job(app: Any) -> None:
         job_queue.run_repeating(reminder_tick, interval=60, first=10)
     except Exception:  # noqa: BLE001 - a queue failure must not stop the bot
         logger.exception("Could not schedule the reminder job")
+    try:
+        job_queue.run_repeating(followup_tick, interval=300, first=20)
+    except Exception:  # noqa: BLE001 - a queue failure must not stop the bot
+        logger.exception("Could not schedule the follow-up job")
+    try:
+        job_queue.run_repeating(automation_tick, interval=300, first=30)
+    except Exception:  # noqa: BLE001 - a queue failure must not stop the bot
+        logger.exception("Could not schedule the automation job")
+
+
+def _register_retention_job(app: Any) -> None:
+    """Schedule the daily retention purge when a job queue is available.
+
+    Retention runs once a day rather than every minute: it deletes rows older
+    than a 180-day window, so hourly runs would only add writes without ever
+    finding more to remove. The first run is delayed ten minutes so startup is
+    never blocked by a large purge.
+    """
+
+    job_queue = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        job_queue = getattr(app, "job_queue", None)
+    if job_queue is None:
+        logger.info(
+            "No job queue available; retention purges will not run "
+            "automatically. Install python-telegram-bot[job-queue] to enable it."
+        )
+        return
+    try:
+        job_queue.run_repeating(retention_tick, interval=86400, first=600)
+    except Exception:  # noqa: BLE001 - a queue failure must not stop the bot
+        logger.exception("Could not schedule the retention job")

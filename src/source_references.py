@@ -29,7 +29,13 @@ from urllib.parse import parse_qs, urlparse
 
 from src.models import SourceRef
 
-__all__ = ["format_source", "message_link", "parse_link", "render_sources"]
+__all__ = [
+    "format_source",
+    "message_link",
+    "message_link_scoped",
+    "parse_link",
+    "render_sources",
+]
 
 # Telegram's supergroup / channel id prefix.
 _SUPERGROUP_PREFIX = "-100"
@@ -107,6 +113,36 @@ def message_link(chat_id: int | str, message_id: int | str, username: str = "") 
     if chat < 0:
         return f"https://t.me/c/{abs(chat)}/{message}"
     return f"https://t.me/c/{chat}/{message}"
+
+
+def message_link_scoped(db: Any, chat_id: int | str, message_id: int | str) -> str:
+    """Build a message link using the group's stored public username.
+
+    Telegram only resolves ``t.me/<username>/<message_id>`` links for public
+    chats. The username is not part of ``message_link``'s arguments at the call
+    sites, so this helper looks it up on ``db`` first and falls back to the
+    best-effort ``/c/`` link when the group is private or unknown.
+
+    Args:
+        db: Storage exposing ``get_group_username(chat_id) -> str``.
+        chat_id: Chat identifier of the message's group.
+        message_id: Per-chat message identifier.
+
+    Returns:
+        A ``https://t.me/...`` URL, or ``""`` for unusable ids. Lookup failures
+        are swallowed so a broken database never hides search results.
+    """
+
+    username = ""
+    getter = getattr(db, "get_group_username", None)
+    if callable(getter):
+        try:
+            raw = getter(chat_id)
+        except Exception:  # noqa: BLE001 - links are best effort, never fatal
+            raw = ""
+        if isinstance(raw, str):
+            username = raw
+    return message_link(chat_id, message_id, username)
 
 
 def _channel_from_text(channel_text: str) -> int | None:

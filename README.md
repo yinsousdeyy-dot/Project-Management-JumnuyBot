@@ -2,8 +2,8 @@
 
 JumnuyBot is a Telegram student assistant. It connects to course groups (with
 explicit admin consent), ingests messages, makes announcements searchable,
-summarizes them with the Rayu AI gateway, and keeps track of assignment
-deadlines and reminders.
+summarizes them with the Rayu AI gateway, digests a whole conversation over a
+period, and keeps track of assignment deadlines and reminders.
 
 Sprint 3 (SCRUM-31--38) delivers the shared foundation and the feature modules
 around it:
@@ -15,19 +15,38 @@ around it:
 | Message ingestion | Duplicate-safe message capture, including photos and documents |
 | Search | Keyword search with a TTL cache |
 | Summary | Announcement summaries with cited sources and AI fallback |
+| Conversation digest | Deterministic per-period digests with stats, speakers, topics and sources |
 | Access control | Admin and authorized-group checks |
 | Source references | Telegram message links and citation rendering |
 | Personal assistant | Reply keyboard, urgency triage, call escalation, recap and reminders |
+| Follow-up memory | "Remind me to reply to …" cards with nudges and explicit acknowledgement |
+| Phone calls | Per-user verified numbers, a monthly call budget and the legacy fallback |
+| Automations | One-sentence rules: recurring reminders and group event alerts |
+| Billing | Free / Pro Student / Group Plus / University, quoted in USD and KHR |
+| Operations | Health endpoint, JSON logs, hot backups and the retention policy |
 | Reliability | Consistent behavior across the modules above |
 
 ## Architecture
 
 ```text
-Telegram  ->  server (bot modules)  ->  SQLite five-table store + TTL cache  ->  Rayu AI gateway
+Telegram  ->  bot modules  ->  SQLite store + TTL cache  ->  Rayu AI gateway
 ```
 
-The storage layer is plain `sqlite3` from the standard library: users, groups,
-messages, assignments and reminders. No external database is required.
+The storage layer is plain `sqlite3` from the standard library. Five foundation tables —
+users, groups, messages, assignments and reminders — plus the phone tables `user_phones`
+and `call_log` are created by `Database.initialize()`. Module-owned tables
+(`study_documents`, `message_edits`, `follow_ups`, `contacts`, `automations`, the billing
+tables and others) are created by each module on construction, so an existing database
+gains them without a migration step. No external database is required.
+
+Search ranks with a bilingual tokenizer: Khmer, which is written without word spaces, is
+split into syllable-ish chunks plus overlapping two-chunk shingles so a long run never
+becomes one unusable token. `MessageSearch.enable_fts` may add an FTS5 table as a candidate
+accelerator; a SQLite build without FTS5 silently keeps the Python scorer.
+
+The AI path is lock-free. A blocking gateway call runs in a worker thread without holding
+the shared database lock, is bounded by `AI_TIMEOUT_SECONDS`, and returns `None` on timeout
+so the caller degrades to its offline path instead of stalling other chats.
 
 ## Setup
 
@@ -66,7 +85,7 @@ export TELEGRAM_BOT_TOKEN=...   # or set it in .env
 
 The token is only needed at run time. Importing the modules and running the
 tests needs no token, and `python main.py` remains an offline demo: it creates
-the five SQLite tables and makes no Telegram or AI calls.
+the SQLite tables and makes no Telegram or AI calls.
 
 ### Commands
 
@@ -74,17 +93,46 @@ the five SQLite tables and makes no Telegram or AI calls.
 | --- | --- |
 | `/start` | Greet the chat, show the assistant keyboard in private chats |
 | `/menu` | Re-show the assistant keyboard and its usage hint |
+| `/help` | Print the command reference |
 | `/ask <question>` | Search ingested messages and reply with cited sources |
-| `/today` | Summarize today's announcements with cited sources |
+| `/today [period]` | Digest the conversation for today (or another period) with cited sources |
+| `/week [period]` | Digest the conversation for the last 7 days |
+| `/month [period]` | Digest the conversation for the last 30 days |
 | `/urgent <task>` | Store a task, triage its urgency, escalate critical ones by phone |
 | `/important <task>` | Store a task that matters without raising an alert |
 | `/search <query>` | Find stored messages, photos and files with links |
 | `/recap` | Summarize the recent window plus open tasks and deadlines |
 | `/schedule <task with deadline>` | Create a task and its reminders |
 | `/tasks` | List open tasks ordered by urgency then deadline |
+| `/assignments [status]` (`/deadlines`) | List tracked deadlines, filtered by `candidate`, `confirmed`, `done`, `dismissed` or `all` |
+| `/confirm <id>` | Confirm a detected deadline and schedule its reminder |
 | `/done <id>` | Mark one of your tasks as done |
+| `/remind <id> [minutes]` | Schedule a reminder; `/remind lead <minutes>` sets your default lead time |
+| `/explain <topic>` | Explain a concept from uploaded study notes and stored messages |
+| `/quiz [topic]` | Generate practice questions from the same material |
+| `/flashcards [topic]` | Create revision flashcards from the same material |
+| `/decisions` | Summarize team decisions and action items from the chat |
+| `/assign <id> [user_id]` | Assign a deadline to a team member |
+| `/mytasks` | List the tasks assigned to you |
+| `/callme <phone>` | Add a number (E.164) and receive a six-digit code |
+| `/verify <code>` | Confirm the code; only verified numbers are dialled |
+| `/stopcalls` | Delete your number and its consent |
+| `/automation <rule>` | Create one automation from a sentence |
+| `/automations` | List your rules with Pause/Resume and Delete buttons |
+| `/pricing` | Show the plans in USD and KHR |
+| `/subscribe <plan>` | Create an ABA PayWay / KHQR checkout link for a plan |
 | `/authorize` | Admin-only: approve the group so the bot may read it |
 | `/revoke` | Admin-only: revoke the group's authorization |
+| `/purge` | Delete stored content: a group admin purges group history, a private user their own archive after a confirmation tap |
+
+Most replies carry inline buttons rather than a second command. A detected deadline
+prompt has `✅ Confirm`, `✏️ Edit` and `❌ Dismiss`: Confirm sets the owner and schedules a
+reminder, Dismiss closes the candidate, and Edit only explains how to set a new date — it
+opens no editor. A follow-up card has `🔗 Open chat`, `✅ Replied` and `⏰ Snooze 1d`. An
+`/automations` row has `Pause`/`Resume` and `Delete`, and a private `/purge` asks
+`Delete everything` / `Cancel`. `/automation`, `/automations`, `/pricing`, `/subscribe` and
+`/deadlines` are registered handlers but are deliberately absent from Telegram's native
+command menu.
 
 The bot must be added to a group and approved by a group admin before it
 reads or answers anything. In groups, plain questions are only answered when
@@ -121,16 +169,175 @@ rate limited by `CALL_RATE_LIMIT_PER_HOUR` and are recorded once per task so a
 repeating reminder never calls twice. Without credentials the assistant reports
 a dry run and makes no network request at all.
 
-Reminder delivery needs `python-telegram-bot[job-queue]`. Without it the bot
-logs a single notice at startup and the rest of the assistant keeps working.
+Reminder delivery needs `python-telegram-bot[job-queue]`. Without it the reminder
+and retention schedulers each log one notice at startup and the rest of the
+assistant keeps working.
 
 ### Deadlines
 
 The deadline parser accepts shapes such as `2026-12-04`, `2026-12-04 17:00`,
 `04/12/2026`, `4 Dec 2026`, `4 December`, `tomorrow`, `tonight`, `in 3 hours` and
 `Friday 5pm`. A date without a time means 23:59 in `DEFAULT_TIMEZONE`; `tonight`
-means 20:00. Two-digit dates are read as day/month for unambiguous days and
-month/day when the first number can only be a month.
+means 20:00. Slash dates are read day-first (`04/12/2026` is 4 December), matching
+local convention; there is no month-first fallback, so `12/25/2026` is not a date.
+
+Detection is live in groups. A freshly stored message in an authorized group is scanned and
+any candidate deadline is posted with `✅ Confirm`, `✏️ Edit` and `❌ Dismiss`. Prompts are
+limited to messages Telegram delivered in the last 10 minutes, so a backfill is recorded
+silently instead of flooding the group.
+
+## Conversation digests
+
+`/today`, `/week` and `/month` (and natural requests such as
+`conversation of today` or `summary for this week`) build a conversation digest
+from the messages stored for the chat. The engine in `src/conversation_digest.py`
+is deterministic and fully offline: counts, per-day activity, top speakers and
+topics are computed from the stored messages alone. When `RAYU_API_KEY` is set
+the configured summarizer may replace the summary text, but the numbers never
+depend on it, and a summarizer failure silently falls back to the deterministic
+summary.
+
+Windows are calendar based in `DEFAULT_TIMEZONE`. `today` and `yesterday` cover
+one local day, `week` the last 7 days and `month` the last 30 days (both
+including today), and `all` covers every stored message. Free text such as
+`3 days` or `2 weeks` produces a custom window. A command argument overrides the
+command's own period only when it names one, so `/week 2 weeks` widens the window
+to 14 days while `/week` alone stays on the last 7 days. A bare `day` is
+deliberately not a period, and unparseable or missing period text defaults to
+today.
+
+A digest reply reports the message, participant, file, photo, media and link
+counts, the busiest day, up to eight top topics, up to five top speakers, recent
+messages and cited sources. When the window mentions conflicting dates the reply
+ends with the shared uncertainty note. The whole reply is capped below Telegram's
+4096-character limit, dropping recent-message lines first. Digests read only
+messages the bot may see: groups must be authorized, and a private chat digests
+only that user's own archive. In a group, a natural digest request must be
+addressed to the bot (`@mention` or a reply) just like any other question.
+
+The digest describes what a chat talked about over a period; the `📝 Summary`
+button (`/recap`) stays the personal recap of recent activity plus your own open
+tasks and deadlines.
+
+## Follow-up memory (private chat)
+
+Private sentences such as `remind me to reply to @dara about the lab report by Friday`,
+`get back to …`, `follow up with …`, `reply to this later` and `I owe … an answer` — or a
+forwarded message — create a follow-up card.
+
+Two module-owned tables, `follow_ups` and `contacts`, store the contact, the subject, the
+due date and the source chat and message id; the Telegram link is recomputed from those ids
+on every render because a saved `t.me` link rots when a message is deleted. Each card has
+`🔗 Open chat`, `✅ Replied` and `⏰ Snooze 1d`; nudges land 24 hours and 2 hours before the
+deadline and at the deadline, never between 21:00 and 09:00 local, and the follow-up expires
+7 days after its deadline.
+
+Telegram exposes no read receipts, so "seen" is not observable and is never used as evidence.
+Acknowledgement is explicit: only `✅ Replied`, a post by you in the source chat after the
+stored message (where the bot is a member), or a caller of the manager closes a follow-up.
+
+## Phone calls
+
+`/callme +85512345678` normalises the number, stores it **unverified** and replies with a
+six-digit code valid for 10 minutes; `/verify <code>` marks it verified. Only verified
+numbers are ever dialled, the number is one row per user, and `/stopcalls` deletes the row
+together with its consent. Accepted prefixes are `+855` and `+1`; anything else is rejected
+rather than dialled blind.
+
+Calls are per user and metered per calendar month by `CALL_BUDGET_MONTHLY` (default `2`;
+`0` disables calls). The hourly limiter still applies, and a task is called at most once
+however often its reminder repeats.
+
+`OWNER_PHONE_NUMBER` is a **legacy fallback only**: it is used when the user has stored no
+number at all, and the reply labels it as legacy and points at `/callme`. An unverified
+number never yields a destination. No SMS provider is wired yet, so the one-time code is
+returned to the caller and logged masked — the flow is opt-in bookkeeping, not proof that
+the number is reachable.
+
+## Automations
+
+One sentence creates a rule; `/automations` lists your rules with `Pause`/`Resume` and
+`Delete` buttons, at most 20 per owner.
+
+```text
+/automation every monday 8am send me this week's deadlines
+/automation when a lecturer posts a PDF in this group tell me
+```
+
+Recognised schedules are `every <weekday> [at <time>]`, `every day [at <time>]`,
+`every <N> <hours|days>`, `in <N> <hours|days>` and `when <keyword|pdf|document>
+[in <group>]`. A five-minute tick delivers due rules, event rules read group traffic before
+the normal handlers, and a rule can never create another rule.
+
+## Billing
+
+Plans are seeded per database and quoted in both currencies students actually use — US
+dollars for ABA transfers, riel for cash and KHQR. Riel prices include VAT.
+
+| Plan | Price |
+| --- | --- |
+| Free | Free forever |
+| Pro Student | $1.99/mo · 8,000៛/mo, or $14.99/semester · 60,000៛/semester |
+| Group Plus | $4.99/mo · 20,000៛/mo, or $15.00/semester |
+| University | from $250.00/year, custom quote, invoiced |
+
+`/pricing` renders that list; `/subscribe <plan>` (for example `/subscribe PRO_STUDENT`)
+returns a deterministic ABA PayWay / KHQR checkout URL and makes no network call. A group
+admin's subscription bills the group, everyone else's bills the person.
+
+The provider webhook is framework-agnostic and needs the **raw request body** plus the
+`X-Payway-Signature` header: the body is hashed with HMAC-SHA256 under
+`PAYMENT_WEBHOOK_SECRET` and compared with `hmac.compare_digest`. A decoded object is
+answered `400 raw_body_required`, a wrong signature `401 invalid_signature`, and a
+correctly signed event is applied at most once because `provider_events` is unique on
+`(provider, event_id)`. A blank secret rejects every event, so no webhook can
+activate a plan; trials are granted by calling `start_trial` directly.
+
+## Admin console
+
+A separate, read-only Streamlit app over the live SQLite file — not the public demo portal:
+
+```bash
+JUMNUY_ADMIN_ENABLED=1 \
+ADMIN_USERNAME=admin \
+ADMIN_PASSWORD_HASH="$(python -m admin_app.pbkdf2 'your-password')" \
+streamlit run admin_app/main.py
+```
+
+It needs **Python 3.11 or 3.12** (Streamlit ships no wheel for 3.14) and renders "Admin
+console disabled" unless `JUMNUY_ADMIN_ENABLED` is exactly `1`. It opens the database with
+`mode=ro`, fails closed when `ADMIN_PASSWORD_HASH` is missing, and expires the session after
+15 idle minutes. Details: `admin_app/README.md`.
+
+## Website
+
+`site/` is a static marketing site and scripted demo: plain HTML, one stylesheet, no build
+step, no CDN and no third-party runtime requests. Open it directly (`open site/index.html`) or
+serve it (`cd site && python3 -m http.server 8000`).
+
+Set `window.JUMNUY_BOT_USERNAME` in `site/config.js` (no `@`, no URL) before launch; every
+Telegram link's target is built from it at load time. The visible `@jumnuybot` copy is separate
+— button labels, footers, `site/i18n/en.json`, `site/i18n/km.json` and the `FALLBACK` object in
+`site/site.js` all spell the handle out and must be updated too. Deploy by
+pointing **GitHub Pages** at branch `main`, folder `/site`, or by publishing `site/` on
+**Netlify** with no build command. All links are relative, so no base URL is needed.
+
+`site/README.md` has the site's own pre-launch checklist.
+
+## Operations
+
+| Concern | How |
+| --- | --- |
+| Health | `HEALTH_PORT` (unset or `0` disables the server) serves `GET /health/live` — 200 while the process serves — and `GET /health/ready`, which answers 503 while the database or scheduler is unhealthy |
+| Logs | `JSON_LOGS=1` emits one JSON object per line with keys `ts`, `level`, `name` and `message`; Telegram tokens and `rayu_sk_…` keys are redacted to `***` in both JSON and plain text, including tracebacks of logged exceptions. A fatal uncaught exception at startup bypasses the formatter and prints a raw traceback to stderr |
+| Backups | `python scripts/backup_sqlite.py --db jumnuybot.db --out backups` takes a consistent `VACUUM INTO` copy while the bot keeps running; `--keep 14` prunes older files |
+| Restore check | `python scripts/restore_check.py backups/jumnuybot-<stamp>.db` runs `PRAGMA integrity_check` and exits non-zero when the file is not a healthy database |
+| Container | `docker compose up -d bot` builds on `python:3.12-slim`, runs as uid 10001, keeps the database in `./data` and health-checks `/health/live` |
+
+Retention is an explicit policy. A daily job deletes messages older than `RETENTION_DAYS`
+(180 by default); `/purge` deletes on demand (a group admin for the group, a private user
+for their own archive after a confirmation tap); and `/revoke` keeps stored rows but records
+a purge horizon, so consent withdrawal deletes them **30 days** later.
 
 ## Environment variables
 
@@ -154,6 +361,19 @@ month/day when the first number can only be a month.
 | `CALL_RATE_LIMIT_PER_HOUR` | `3` | Maximum escalation calls per hour |
 | `CRITICAL_CALL_WINDOW_HOURS` | `24` | Window inside which a task counts as critical |
 | `RECAP_HOURS` | `24` | Default recap window for `📝 Summary` |
+| `CALL_BUDGET_MONTHLY` | `2` | Per-user cap on escalation calls per calendar month; `0` disables calls |
+| `AI_TIMEOUT_SECONDS` | `45` | Timeout for one Rayu gateway request; on expiry the caller uses its offline path |
+| `AI_DAILY_QUOTA_PER_USER` | `60` | Per-user daily cap on hosted-model calls; `0` disables the cap |
+| `RETENTION_DAYS` | `180` | Days of stored messages kept before the daily purge |
+| `PAYMENT_WEBHOOK_SECRET` | empty | HMAC secret checked against `X-Payway-Signature`; blank rejects every webhook event (secret) |
+| `HEALTH_PORT` | unset | Port for `/health/live` and `/health/ready`; unset or `0` disables the server |
+| `JSON_LOGS` | unset | `1` emits one JSON object per log line, otherwise plain text |
+| `JUMNUY_ADMIN_ENABLED` | unset | `1` allows the separate admin console to start |
+
+`.env.example` lists `HEALTH_PORT=8080` and `JSON_LOGS=1` as example values; the code defaults above are what apply when they are unset.
+
+Digest windows themselves take no extra variables; `DEFAULT_TIMEZONE` decides
+where each local day starts.
 
 ## Web portal & Streamlit Community Cloud
 
@@ -176,11 +396,22 @@ Deploy on [Streamlit Community Cloud](https://share.streamlit.io/):
 
 ## Tests
 
-Tests are offline and use in-memory SQLite databases only.
+Tests are offline and use in-memory or temporary-file SQLite databases.
 
 ```bash
 python -m pytest -q
 ```
+
+The suite collects 1023 tests. CI runs the same command on Python 3.11 and 3.12 behind
+three gates: `python -m ruff check src tests main.py`,
+`python -m mypy src --ignore-missing-imports --no-strict-optional`, and
+`python -m pytest -q --cov=src --cov-report=term-missing --cov-fail-under=80`.
+
+`tests/test_conversation_digest.py` covers the digest engine (period parsing,
+window boundaries, stats, rendering and the uncertainty note), and
+`tests/test_digest_handlers.py` covers the handler wiring: the three commands,
+the optional period argument, the authorization gate, the uncertainty note and
+natural-language digest phrases in groups and private chats.
 
 ## Notes
 

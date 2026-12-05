@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from src.config import Database, Settings
+from src.message_search import visible_chat_ids
 from src.models import Message
 
 __all__ = ["StudyAssistant"]
@@ -118,9 +119,11 @@ class StudyAssistant:
         db: Database,
         settings: Settings,
         client: Any | None = None,
+        usage: Any | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
+        self.usage = usage
         if client is not None:
             self.client: Any | None = client
         elif getattr(settings, "rayu_api_key", ""):
@@ -143,9 +146,24 @@ class StudyAssistant:
             return ""
         try:
             answer = self.client.complete(prompt)
-            return answer.strip() if isinstance(answer, str) else ""
         except Exception:
             return ""
+        if self.usage is not None:
+            self._record_usage(prompt, answer)
+        return answer.strip() if isinstance(answer, str) else ""
+
+    def _record_usage(self, prompt: str, answer: Any) -> None:
+        """Meter one study-assistant generation (best-effort)."""
+
+        tokens_out = len(answer) // 4 if isinstance(answer, str) else 0
+        if self.usage is None:
+            return
+        try:
+            self.usage.record(
+                0, 0, "study_assistant", len(prompt) // 4, tokens_out
+            )
+        except Exception:  # noqa: BLE001 - metering must never break a reply
+            return
 
     # -- Lecture & Document Assistant (SCRUM-46, 47, 48) -------------------
 
@@ -178,26 +196,65 @@ class StudyAssistant:
             f"({len(capped)} chars). Use /explain <topic>, /quiz, or /flashcards."
         )
 
-    def list_documents(self, chat_id: int | None = None) -> list[dict[str, Any]]:
-        """List stored study documents."""
+    def _scope(self, chat_id: int | None, owner_user_id: int | None) -> list[int] | None:
+        """Resolve the chat ids a study query may read, or ``None`` for no filter."""
+
+        if chat_id is not None:
+            return [int(chat_id)]
+        if owner_user_id is None:
+            return None
+        return visible_chat_ids(self.db, int(owner_user_id))
+
+    def _messages(
+        self, chat_id: int | None, owner_user_id: int | None
+    ) -> list[Message]:
+        """List messages for the resolved scope, never leaking other chats."""
+
+        scope = self._scope(chat_id, owner_user_id)
+        if scope is None:
+            return self.db.list_messages(None)
+        return self.db.list_messages_for_chats(scope)
+
+    def list_documents(
+        self,
+        chat_id: int | None = None,
+        owner_user_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List stored study documents.
+
+        Args:
+            chat_id: Optional chat filter.
+            owner_user_id: Reader to scope by when ``chat_id`` is ``None``.
+                Only their private archive and the groups they have posted in
+                are returned. ``None`` here keeps the historical unscoped
+                behaviour used by tests and admin flows.
+        """
 
         self._ensure_table()
-        if chat_id is None:
+        scope = self._scope(chat_id, owner_user_id)
+        if scope is None:
             return self.db.query("SELECT * FROM study_documents ORDER BY id DESC")
+        placeholders = ", ".join("?" for _ in scope)
         return self.db.query(
-            "SELECT * FROM study_documents WHERE chat_id = ? ORDER BY id DESC",
-            (int(chat_id),),
+            f"SELECT * FROM study_documents WHERE chat_id IN ({placeholders}) "
+            "ORDER BY id DESC",
+            tuple(scope),
         )
 
-    def explain_concept(self, topic: str, chat_id: int | None = None) -> str:
+    def explain_concept(
+        self,
+        topic: str,
+        chat_id: int | None = None,
+        owner_user_id: int | None = None,
+    ) -> str:
         """Explain ``topic`` using uploaded study docs and group messages."""
 
         clean_topic = (topic or "").strip()
         if not clean_topic:
             return "Usage: /explain <topic>"
 
-        docs = self.list_documents(chat_id)
-        messages = self.db.list_messages(chat_id)
+        docs = self.list_documents(chat_id, owner_user_id)
+        messages = self._messages(chat_id, owner_user_id)
         snippets = _relevant_snippets(clean_topic, docs, messages, limit=6)
 
         context_block = "\n".join(f"- {s}" for s in snippets) if snippets else "(no stored notes)"
@@ -219,12 +276,16 @@ class StudyAssistant:
     # -- Exam Preparation Companion (SCRUM-53, 54, 55) ---------------------
 
     def generate_quiz(
-        self, topic: str = "", chat_id: int | None = None, count: int = 3
+        self,
+        topic: str = "",
+        chat_id: int | None = None,
+        count: int = 3,
+        owner_user_id: int | None = None,
     ) -> str:
         """Generate practice quiz questions from stored docs and messages."""
 
-        docs = self.list_documents(chat_id)
-        messages = self.db.list_messages(chat_id)
+        docs = self.list_documents(chat_id, owner_user_id)
+        messages = self._messages(chat_id, owner_user_id)
         snippets = _relevant_snippets(topic, docs, messages, limit=max(count * 2, 6))
         if not snippets:
             return "No study material or messages found yet to generate a quiz."
@@ -250,12 +311,16 @@ class StudyAssistant:
         return "\n\n".join(lines)
 
     def generate_flashcards(
-        self, topic: str = "", chat_id: int | None = None, count: int = 4
+        self,
+        topic: str = "",
+        chat_id: int | None = None,
+        count: int = 4,
+        owner_user_id: int | None = None,
     ) -> str:
         """Generate revision flashcards from stored docs and messages."""
 
-        docs = self.list_documents(chat_id)
-        messages = self.db.list_messages(chat_id)
+        docs = self.list_documents(chat_id, owner_user_id)
+        messages = self._messages(chat_id, owner_user_id)
         snippets = _relevant_snippets(topic, docs, messages, limit=max(count, 5))
         if not snippets:
             return "No study material or messages found yet to create flashcards."
@@ -302,17 +367,62 @@ class StudyAssistant:
         return f"Team Meeting Decisions:\n{formatted}"
 
     def assign_owner(
-        self, assignment_id: int, owner_user_id: int
+        self,
+        assignment_id: int,
+        owner_user_id: int,
+        actor_id: int | None = None,
+        chat_id: int | None = None,
     ) -> tuple[bool, str]:
-        """Assign explicit ownership of an assignment to ``owner_user_id``."""
+        """Assign explicit ownership of an assignment to ``owner_user_id``.
+
+        When ``actor_id`` is supplied the caller must be able to see the task:
+        a configured admin, the current owner, or a member of the chat the task
+        came from. Without an actor the historical permissive behaviour holds.
+        """
 
         row = self.db.get_assignment(int(assignment_id))
         if row is None:
             return False, f"Assignment #{assignment_id} not found."
+        if actor_id is not None and not self._can_assign_owner(row, actor_id, chat_id):
+            return False, f"You don't have access to task #{assignment_id}."
         self.db.update_assignment(int(assignment_id), owner_user_id=int(owner_user_id))
         return True, (
             f"Assigned #{assignment_id} ({row['title']}) to user {int(owner_user_id)}."
         )
+
+    def _can_assign_owner(
+        self,
+        row: dict[str, Any],
+        actor_id: int,
+        chat_id: int | None,
+    ) -> bool:
+        """Return whether ``actor_id`` may reassign the task in ``row``."""
+
+        try:
+            actor = int(actor_id)
+        except (TypeError, ValueError):
+            return True
+
+        if actor in {int(admin) for admin in getattr(self.settings, "admin_user_ids", ())}:
+            return True
+
+        if row.get("owner_user_id") is not None:
+            try:
+                if int(row["owner_user_id"]) == actor:
+                    return True
+            except (TypeError, ValueError):
+                pass
+
+        source_chat = row.get("source_chat_id")
+        if source_chat is None:
+            return True
+        if chat_id is None:
+            # Unscoped internal caller: nothing to compare the task against.
+            return True
+        try:
+            return int(chat_id) == int(source_chat)
+        except (TypeError, ValueError):
+            return False
 
     def list_my_tasks(self, owner_user_id: int) -> list[dict[str, Any]]:
         """List all assignments owned by ``owner_user_id``."""

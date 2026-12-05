@@ -25,6 +25,7 @@ _OPTIONAL_MODULES: tuple[tuple[str, str, str, tuple[Any, ...]], ...] = (
     ("summarizer", "src.announcement_summary", "AnnouncementSummarizer", (None, None)),
     ("urgency", "src.urgency", "UrgencyAnalyzer", (None,)),
     ("calls", "src.call_escalation", "CallEscalator", (None,)),
+    ("digest", "src.conversation_digest", "ConversationDigest", (None, None)),
 )
 
 #: Modules that depend on other modules, built only when their inputs exist.
@@ -51,6 +52,7 @@ def _build_optional_modules(
         "summarizer": (settings, db),
         "urgency": (settings,),
         "calls": (settings,),
+        "digest": (db, settings),
     }
     for key, module_name, class_name, _ in _OPTIONAL_MODULES:
         try:
@@ -147,6 +149,7 @@ def main() -> int:
         f"{len(MENU_BUTTONS)} buttons" if _ASSISTANT_KEY in app else "unavailable"
     ))
     print("  call escalation: " + ("configured" if _calls_configured(app) else "dry-run"))
+    print("  conversation digest: " + ("available" if "digest" in app else "unavailable"))
     print("  mode: offline (no Telegram or Rayu network calls made)")
 
     db.close()

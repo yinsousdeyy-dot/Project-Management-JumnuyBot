@@ -17,6 +17,7 @@ still becomes searchable. Text-only messages keep their original shape.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -42,6 +43,69 @@ _NAMED_DOCUMENT_KINDS = frozenset({"document"})
 
 #: Maximum length of a stored file name, to keep rows small and safe.
 _FILE_NAME_LIMIT = 200
+
+#: Edit history. Created on construction exactly like ``study_documents``, so an
+#: existing database gains the table without a schema migration elsewhere.
+_EDIT_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS message_edits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    old_text TEXT NOT NULL DEFAULT '',
+    new_text TEXT NOT NULL DEFAULT '',
+    edited_at TEXT NOT NULL
+)
+"""
+
+_EDIT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_message_edits_message "
+    "ON message_edits (chat_id, message_id)"
+)
+
+
+def _utc_now() -> str:
+    """Return the current instant as an ISO-8601 UTC string."""
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _edited_message_of(payload: Any) -> dict[str, Any] | None:
+    """Return the edited message mapping of a Telegram update or payload.
+
+    ``{"edited_message": {...}}``, ``{"message": {...}}`` and a bare message
+    dictionary are all accepted, so the same payload builder used for ingestion
+    can feed the edit path. ``None`` means the payload carries no message.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    message = payload.get("edited_message")
+    if not isinstance(message, dict):
+        message = payload.get("message")
+    if not isinstance(message, dict):
+        message = payload
+    return message
+
+
+def _message_body(message: dict[str, Any]) -> str:
+    """Return the stored body for an edited message (caption as fallback).
+
+    An edit that clears the text of a media message keeps the bracketed media
+    label, so the message stays findable instead of becoming an empty row. A
+    non-media message edited to blank text is stored as an empty body, which
+    matches what members now see in Telegram.
+    """
+
+    text = message.get("text")
+    if text is None:
+        text = message.get("caption")
+    body = _coerce_text(text)
+    if body:
+        return body
+    media = extract_media(message) or normalize_media(message.get("media"))
+    if media is not None:
+        return media_label(media)
+    return ""
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -278,6 +342,25 @@ class MessageIngestor:
     def __init__(self, db: Database, cache: Any | None = None) -> None:
         self.db = db
         self.cache = cache
+        self._ensure_edit_table()
+
+    def _ensure_edit_table(self) -> None:
+        """Create the ``message_edits`` history table (idempotent).
+
+        The table is created here rather than in :data:`src.config.TABLE_SCHEMA`
+        for the same reason as ``study_documents``: it can be added to a live
+        database without changing the five-table foundation schema. A closed or
+        read-only database is ignored, because edit history is a durability
+        nicety and must never prevent ingestion from working.
+        """
+
+        for statement in (_EDIT_TABLE_SQL, _EDIT_INDEX_SQL):
+            try:
+                self.db.execute(statement)
+            except (sqlite3.Error, AttributeError):
+                # A closed/read-only database or a storage stub without `execute`
+                # still ingests; only the edit-history table is unavailable.
+                return
 
     def ingest(
         self,
@@ -416,6 +499,107 @@ class MessageIngestor:
             # Defensive: Telegram has many update variants; ingestion must not
             # crash the dispatcher on any unexpected shape.
             return None
+
+    def apply_edit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Sync a Telegram edit onto an already-stored message.
+
+        Telegram sends an ``edited_message`` update whenever a member changes a
+        message body. Without this path the archive would keep answering with
+        text the author has since retracted, so the stored row is rewritten and
+        the previous body is preserved in ``message_edits`` for auditability.
+
+        Only messages that were actually stored are touched: an edit for a
+        message the bot never saw (sent before consent, or already purged) is
+        reported as ``changed=False`` instead of being inserted, because
+        :meth:`ingest` is the only path that may create rows.
+
+        Args:
+            payload: Telegram update or raw message mapping. Both
+                ``{"edited_message": {...}}`` and a bare edited-message dict are
+                accepted, and the same normalization as
+                :meth:`ingest_telegram_message` applies.
+
+        Returns:
+            ``{"ok": bool, "changed": bool, "reason": str}``. ``ok`` is
+            ``False`` only when the chat is unauthorized or the payload is
+            malformed; an edit that matches no stored row is ``ok=True`` with
+            ``changed=False`` so a caller can stay silent about it.
+        """
+
+        try:
+            message = _edited_message_of(payload)
+            if message is None:
+                return {"ok": False, "changed": False, "reason": "invalid"}
+
+            chat_id = _extract_chat_id(message.get("chat"))
+            message_id = _coerce_int(message.get("message_id"))
+            if message_id is None:
+                message_id = _coerce_int(message.get("id"))
+            if chat_id is None or message_id is None:
+                return {"ok": False, "changed": False, "reason": "invalid"}
+
+            # Privacy by default: an edit in a chat that never consented is
+            # refused before anything is read or written.
+            if not self.db.is_group_authorized(chat_id):
+                return {"ok": False, "changed": False, "reason": "unauthorized"}
+
+            stored = self.db.get_message(chat_id, message_id)
+            if stored is None:
+                return {"ok": True, "changed": False, "reason": "not_stored"}
+
+            new_text = _message_body(message)
+            if new_text == stored.text:
+                # Telegram re-delivers edits; an identical body is not a change.
+                return {"ok": True, "changed": False, "reason": "unchanged"}
+
+            if not self.db.update_message_text(chat_id, message_id, new_text):
+                return {"ok": True, "changed": False, "reason": "not_stored"}
+
+            edited_at = _normalize_date(message.get("edit_date")) or _utc_now()
+            self.db.record_message_edit(
+                chat_id, message_id, stored.text, new_text, edited_at
+            )
+            self._invalidate_cache(chat_id)
+            return {"ok": True, "changed": True, "reason": "updated"}
+        except Exception:
+            # Defensive, exactly like ``ingest_telegram_message``: a malformed
+            # edit must never crash the dispatcher.
+            return {"ok": False, "changed": False, "reason": "invalid"}
+
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        """Remove one stored message, returning whether a row was deleted.
+
+        Used when Telegram reports a deletion and by an admin purge. Deleting a
+        message that was never stored (or already removed) is a no-op that
+        returns ``False``, so repeated deletions stay idempotent.
+
+        Authorization is deliberately *not* re-checked here: a message that was
+        legitimately stored must remain removable after consent is revoked,
+        which is exactly when purging matters most.
+
+        Args:
+            chat_id: Telegram chat identifier; numeric strings are accepted.
+            message_id: Per-chat Telegram message identifier.
+
+        Returns:
+            ``True`` when a row was removed, ``False`` otherwise.
+        """
+
+        chat = _coerce_int(chat_id)
+        mid = _coerce_int(message_id)
+        if chat is None or mid is None:
+            return False
+        try:
+            cursor = self.db.execute(
+                "DELETE FROM messages WHERE chat_id = ? AND message_id = ?",
+                (chat, mid),
+            )
+        except sqlite3.Error:
+            return False
+        if cursor.rowcount <= 0:
+            return False
+        self._invalidate_cache(chat)
+        return True
 
     def _invalidate_cache(self, chat_id: int) -> None:
         """Best-effort search-cache invalidation after a successful store.

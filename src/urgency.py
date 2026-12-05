@@ -18,9 +18,13 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from src.config import Settings
 from src.deadline_parser import ParsedDeadline
+
+if TYPE_CHECKING:
+    from src.ai_usage import UsageMeter
 
 __all__ = ["UrgencyAnalyzer", "UrgencyVerdict", "PRIORITIES"]
 
@@ -205,6 +209,8 @@ class UrgencyAnalyzer:
             omitted and ``settings.rayu_api_key`` is set, a
             :class:`~src.announcement_summary.RayuClient` is created lazily.
         now: Optional fixed reference instant, mainly for tests.
+        usage: Optional :class:`~src.ai_usage.UsageMeter` recording estimated
+            token usage after each successful AI verdict.
     """
 
     def __init__(
@@ -212,9 +218,11 @@ class UrgencyAnalyzer:
         settings: Settings,
         client: object | None = None,
         now: datetime | None = None,
+        usage: "UsageMeter | None" = None,
     ) -> None:
         self.settings = settings
         self.now = now
+        self.usage: "UsageMeter | None" = usage
         self._client = client
         self._client_resolved = client is not None
 
@@ -382,11 +390,26 @@ class UrgencyAnalyzer:
             raw = client.complete(prompt)  # type: ignore[attr-defined]
         except Exception:
             return None, False, ""
+        if self.usage is not None:
+            self._record_usage(prompt, raw)
         parsed = parse_ai_verdict(raw)
         if parsed is None:
             return None, False, ""
         priority, urgent, reason = parsed
         return priority, urgent, reason
+
+    def _record_usage(self, prompt: str, answer: object) -> None:
+        """Meter one AI verdict; a metering failure never affects triage."""
+
+        if self.usage is None:
+            return
+        tokens_out = len(answer) // 4 if isinstance(answer, str) else 0
+        try:
+            self.usage.record(
+                0, 0, "urgency", len(prompt) // 4, tokens_out
+            )
+        except Exception:  # noqa: BLE001 - metering must never break triage
+            return
 
     def _resolve_client(self) -> object | None:
         """Return the injected client or lazily build a Rayu client."""
