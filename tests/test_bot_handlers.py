@@ -903,6 +903,16 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
         "schedule",
         "tasks",
         "done",
+        "assignments",
+        "deadlines",
+        "confirm",
+        "remind",
+        "explain",
+        "quiz",
+        "flashcards",
+        "decisions",
+        "assign",
+        "mytasks",
     }
 
     assert any(isinstance(h, ChatMemberHandler) for h in app.handlers)

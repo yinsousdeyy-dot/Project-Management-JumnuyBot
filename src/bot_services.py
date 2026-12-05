@@ -28,12 +28,14 @@ from typing import Any
 
 from src.access_control import AccessController
 from src.announcement_summary import AnnouncementSummarizer
+from src.assignment_manager import AssignmentManager, ReminderScheduler
 from src.call_escalation import CallEscalator
 from src.config import Database, Settings, load_settings
 from src.group_connector import GroupConnector
 from src.message_ingestion import MessageIngestor
 from src.message_search import MessageSearch, TTLCache
 from src.personal_assistant import PersonalAssistant
+from src.study_assistant import StudyAssistant
 from src.urgency import UrgencyAnalyzer
 
 __all__ = ["BotServices", "build_services"]
@@ -56,6 +58,9 @@ class BotServices:
         urgency: Urgency analyzer behind the urgent/important buttons.
         calls: Phone-call escalator for critical tasks.
         assistant: Private-chat decision logic for the reply keyboard.
+        reminders: Deadline reminder scheduler over the ``reminders`` table.
+        assignments: Assignment detection, confirmation and completion.
+        study: Lecture, exam-prep and group-project study assistant.
         lock: Serializes blocking work submitted through :meth:`call`.
     """
 
@@ -70,6 +75,9 @@ class BotServices:
     urgency: UrgencyAnalyzer | None = None
     calls: CallEscalator | None = None
     assistant: PersonalAssistant | None = None
+    reminders: ReminderScheduler | None = None
+    assignments: AssignmentManager | None = None
+    study: StudyAssistant | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -146,6 +154,9 @@ def build_services(
         urgency,
         calls,
     )
+    reminders = ReminderScheduler(database, resolved)
+    assignments = AssignmentManager(database, resolved, scheduler=reminders)
+    study = StudyAssistant(database, resolved, client=summarizer_client)
 
     return BotServices(
         settings=resolved,
@@ -159,4 +170,7 @@ def build_services(
         urgency=urgency,
         calls=calls,
         assistant=assistant,
+        reminders=reminders,
+        assignments=assignments,
+        study=study,
     )

@@ -7,6 +7,8 @@ import time, and is never printed.
 
 from __future__ import annotations
 
+import logging
+
 from src.telegram_bot import run
 
 __all__ = ["main"]
@@ -19,6 +21,10 @@ def main() -> int:
         ``0`` after a clean shutdown.
     """
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     run()
     return 0
 

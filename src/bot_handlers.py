@@ -64,11 +64,22 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
     from src.bot_services import BotServices
 
 __all__ = [
+    "BOT_COMMANDS",
     "CHAT_MESSAGE_LIMIT",
     "chunk_text",
+    "cmd_assign",
+    "cmd_assignments",
+    "cmd_confirm",
+    "cmd_decisions",
+    "cmd_explain",
+    "cmd_flashcards",
+    "cmd_mytasks",
+    "cmd_quiz",
+    "cmd_remind",
     "is_addressed_to_bot",
     "main_menu_keyboard",
     "on_approve",
+    "on_document",
     "on_error",
     "on_group_text",
     "on_my_chat_member",
@@ -90,6 +101,33 @@ _APPROVE_PATTERN = r"^approve:-?\d+$"
 #: Parsing variant with a capture group for the chat id.
 _APPROVE_PARSE_RE = re.compile(r"^approve:(-?\d+)$")
 
+#: Telegram native command menu entries registered via ``set_my_commands``.
+BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("start", "Start the bot or request group consent"),
+    ("menu", "Show the assistant keyboard"),
+    ("help", "Show all available commands"),
+    ("ask", "Search class messages with cited links"),
+    ("today", "Summarize today's announcements"),
+    ("urgent", "Triage a task and escalate critical ones"),
+    ("important", "Store a task that matters"),
+    ("search", "Find stored messages, photos and files"),
+    ("recap", "Summarize recent activity and open tasks"),
+    ("schedule", "Create a task and its reminders"),
+    ("tasks", "List your open tasks"),
+    ("assignments", "List detected or confirmed deadlines"),
+    ("confirm", "Confirm a deadline and schedule a reminder"),
+    ("done", "Mark an assignment as completed"),
+    ("remind", "Schedule or configure reminder lead time"),
+    ("explain", "Explain a concept from study notes"),
+    ("quiz", "Generate practice quiz questions"),
+    ("flashcards", "Create revision flashcards"),
+    ("decisions", "Summarize team meeting decisions"),
+    ("assign", "Assign a task to a team member"),
+    ("mytasks", "List tasks assigned to you"),
+    ("authorize", "Admin: authorize this group"),
+    ("revoke", "Admin: revoke group authorization"),
+)
+
 #: Statuses that mean the bot is now a (usable) member of the chat.
 _ADDED_STATUSES = frozenset({"member", "administrator"})
 
@@ -105,6 +143,10 @@ WELCOME_TEXT = (
     "Commands:\n"
     "/ask <question> - search class messages\n"
     "/today - summarize today's announcements\n"
+    "/assignments - list detected or confirmed deadlines\n"
+    "/confirm <id> - confirm a candidate deadline and schedule a reminder\n"
+    "/done <id> - mark an assignment as completed\n"
+    "/remind <id> [minutes] - schedule or configure reminders\n"
     "/help - show this help\n\n"
     "Admins can enable the bot in a group with /authorize and disable it "
     "with /revoke."
@@ -114,6 +156,13 @@ HELP_TEXT = (
     "JumnuyBot help\n\n"
     "/ask <question> - search stored class messages and get cited links\n"
     "/today - summarize today's announcements with sources\n"
+    "/assignments [status] - list tracked assignments and deadlines\n"
+    "/confirm <id> - confirm a detected deadline and set a reminder\n"
+    "/done <id> - mark an assignment as done\n"
+    "/remind <id> [minutes] | /remind lead <minutes> - manage reminders\n"
+    "/explain <topic> - explain a concept from study notes\n"
+    "/quiz [topic] | /flashcards [topic] - exam practice\n"
+    "/decisions | /assign <id> [user_id] | /mytasks - group project tracking\n"
     "/help - show this help\n\n"
     "In a group, mention me (@{username}) or reply to one of my messages to "
     "ask a question. Groups must be authorized by an admin first. "
@@ -1165,6 +1214,279 @@ async def reminder_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
                 logger.debug("Could not deliver a reminder to chat %s", chat_id)
 
 
+def _format_assignments(rows: Iterable[dict[str, Any]]) -> str:
+    """Render assignment rows as numbered lines with status and source link."""
+
+    lines: list[str] = []
+    for row in rows:
+        aid = row.get("id")
+        status = row.get("status", "candidate")
+        title = row.get("title", "")
+        due = row.get("due_date") or "no due date"
+        line = f"#{aid} [{status}] {title}\nDue: {due}"
+        src_chat = row.get("source_chat_id")
+        src_msg = row.get("source_message_id")
+        if src_chat and src_msg:
+            link = message_link(src_chat, src_msg)
+            if link:
+                line += f"\n{link}"
+        lines.append(line)
+    return "\n\n".join(lines)
+
+
+async def cmd_assignments(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/assignments [status]`` (or ``/deadlines``)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.assignments is None:
+        return
+
+    chat = getattr(update, "effective_chat", None)
+    is_private = _chat_type(chat) == "private"
+    if not is_private:
+        allowed, reason = await services.call(
+            services.access.check_query, _sender_id(update), chat_id
+        )
+        if not allowed:
+            await _reply(context, chat_id, reason)
+            return
+
+    arg = (context.args[0].strip().lower() if context.args else "")
+    status_filter = None if arg in {"", "all"} else arg
+    scope_chat = None if is_private else chat_id
+    rows = await services.call(services.assignments.list_tasks, scope_chat, status_filter)
+    if not rows:
+        await _reply(context, chat_id, "No tracked assignments found.")
+        return
+
+    body = f"Tracked assignments:\n\n{_format_assignments(rows)}"
+    await _reply(context, chat_id, body)
+
+
+async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/confirm <assignment_id>``: confirm task & schedule reminder."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.assignments is None:
+        return
+    if not context.args:
+        await _reply(context, chat_id, "Usage: /confirm <assignment_id>")
+        return
+    try:
+        assignment_id = int(context.args[0])
+    except ValueError:
+        await _reply(context, chat_id, "Assignment id must be a number.")
+        return
+
+    _, message = await services.call(
+        services.assignments.confirm_task, assignment_id, _sender_id(update)
+    )
+    await _reply(context, chat_id, message)
+
+
+async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/remind <id> [minutes]`` or ``/remind lead <minutes>``."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None or services.reminders is None:
+        return
+
+    args = context.args or []
+    if not args:
+        await _reply(
+            context,
+            chat_id,
+            "Usage: /remind <assignment_id> [minutes] or /remind lead <minutes>",
+        )
+        return
+
+    if args[0].lower() == "lead":
+        if len(args) < 2:
+            await _reply(context, chat_id, "Usage: /remind lead <minutes>")
+            return
+        try:
+            minutes = int(args[1])
+        except ValueError:
+            await _reply(context, chat_id, "Minutes must be a number.")
+            return
+        username = getattr(getattr(update, "effective_user", None), "username", "") or ""
+        _, message = await services.call(
+            services.reminders.set_user_lead_minutes, user_id, minutes, username
+        )
+        await _reply(context, chat_id, message)
+        return
+
+    try:
+        assignment_id = int(args[0])
+    except ValueError:
+        await _reply(context, chat_id, "Assignment id must be a number.")
+        return
+
+    lead_override: int | None = None
+    if len(args) >= 2:
+        try:
+            lead_override = int(args[1])
+        except ValueError:
+            await _reply(context, chat_id, "Lead minutes must be a number.")
+            return
+
+    _, message = await services.call(
+        services.reminders.schedule_reminder, assignment_id, user_id, lead_override
+    )
+    await _reply(context, chat_id, message)
+
+
+async def _check_group_access(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, services: "BotServices", chat_id: int
+) -> bool:
+    """Allow private chats or authorized groups; reply with denial reason otherwise."""
+
+    chat = getattr(update, "effective_chat", None)
+    if _chat_type(chat) == "private":
+        return True
+    allowed, reason = await services.call(
+        services.access.check_query, _sender_id(update), chat_id
+    )
+    if not allowed:
+        await _reply(context, chat_id, reason)
+        return False
+    return True
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Parse and store uploaded study documents (SCRUM-47)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    message = getattr(update, "effective_message", None)
+    doc = getattr(message, "document", None) if message is not None else None
+    if chat_id is None or doc is None or services.study is None:
+        return
+    if not await _check_group_access(update, context, services, chat_id):
+        return
+
+    tg_file = await doc.get_file()
+    raw = bytes(await tg_file.download_as_bytearray())
+    filename = getattr(doc, "file_name", None) or "study_note.txt"
+    _, reply = await services.call(
+        services.study.upload_document, chat_id, filename, raw, _sender_id(update) or 0
+    )
+    await _reply(context, chat_id, reply)
+
+
+async def cmd_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/explain <topic>`` (SCRUM-48)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.study is None:
+        return
+    if not await _check_group_access(update, context, services, chat_id):
+        return
+    topic = " ".join(context.args or []).strip()
+    scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
+    answer = await services.call(services.study.explain_concept, topic, scope_chat)
+    await _reply(context, chat_id, answer)
+
+
+async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/quiz [topic]`` (SCRUM-54)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.study is None:
+        return
+    if not await _check_group_access(update, context, services, chat_id):
+        return
+    topic = " ".join(context.args or []).strip()
+    scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
+    answer = await services.call(services.study.generate_quiz, topic, scope_chat)
+    await _reply(context, chat_id, answer)
+
+
+async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/flashcards [topic]`` (SCRUM-55)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.study is None:
+        return
+    if not await _check_group_access(update, context, services, chat_id):
+        return
+    topic = " ".join(context.args or []).strip()
+    scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
+    answer = await services.call(services.study.generate_flashcards, topic, scope_chat)
+    await _reply(context, chat_id, answer)
+
+
+async def cmd_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/decisions`` (SCRUM-57): summarize team meeting decisions."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.study is None:
+        return
+    if not await _check_group_access(update, context, services, chat_id):
+        return
+    answer = await services.call(services.study.summarize_decisions, chat_id)
+    await _reply(context, chat_id, answer)
+
+
+async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/assign <assignment_id> [user_id]`` (SCRUM-58)."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    if chat_id is None or services.study is None:
+        return
+    args = context.args or []
+    if not args:
+        await _reply(context, chat_id, "Usage: /assign <assignment_id> [user_id] (or reply to a user)")
+        return
+    try:
+        assignment_id = int(args[0])
+    except ValueError:
+        await _reply(context, chat_id, "Assignment id must be a number.")
+        return
+
+    target_user: int | None = None
+    if len(args) >= 2:
+        try:
+            target_user = int(args[1])
+        except ValueError:
+            await _reply(context, chat_id, "User id must be a number.")
+            return
+    else:
+        reply_msg = getattr(getattr(update, "effective_message", None), "reply_to_message", None)
+        reply_user = getattr(reply_msg, "from_user", None)
+        target_user = getattr(reply_user, "id", None) or _sender_id(update)
+
+    if target_user is None:
+        await _reply(context, chat_id, "Could not determine target user id.")
+        return
+    _, msg = await services.call(services.study.assign_owner, assignment_id, target_user)
+    await _reply(context, chat_id, msg)
+
+
+async def cmd_mytasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/mytasks`` (SCRUM-58): list tasks owned by the caller."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None or services.study is None:
+        return
+    rows = await services.call(services.study.list_my_tasks, user_id)
+    if not rows:
+        await _reply(context, chat_id, "You have no assigned tasks.")
+        return
+    await _reply(context, chat_id, f"Your assigned tasks:\n\n{_format_assignments(rows)}")
+
+
 async def on_error(update: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log an update-processing failure and reply briefly, never re-raising.
 
@@ -1207,11 +1529,24 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CommandHandler("recap", cmd_recap))
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("tasks", cmd_tasks))
+    app.add_handler(CommandHandler(["assignments", "deadlines"], cmd_assignments))
+    app.add_handler(CommandHandler("confirm", cmd_confirm))
     app.add_handler(CommandHandler("done", cmd_done))
+    app.add_handler(CommandHandler("remind", cmd_remind))
+    app.add_handler(CommandHandler("explain", cmd_explain))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("flashcards", cmd_flashcards))
+    app.add_handler(CommandHandler("decisions", cmd_decisions))
+    app.add_handler(CommandHandler("assign", cmd_assign))
+    app.add_handler(CommandHandler("mytasks", cmd_mytasks))
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
     app.add_handler(CallbackQueryHandler(on_approve, pattern=_APPROVE_PATTERN))
+
+    # Study-document uploads are handled outside private chats; the private
+    # handler below already covers documents in one-to-one conversations.
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.GROUPS, on_document))
 
     # Private chats carry the assistant keyboard, so they are routed before the
     # group handler: a private message must never be treated as group chatter.
@@ -1227,7 +1562,7 @@ def register_handlers(app: Any) -> None:
     )
     app.add_handler(
         MessageHandler(
-            filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND,
+            filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
             on_group_text,
         )
     )

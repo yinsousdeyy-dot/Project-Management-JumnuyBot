@@ -17,9 +17,11 @@ from src.personal_assistant import MENU_BUTTONS
 # (app key, module path, class name, constructor args in contract order)
 _OPTIONAL_MODULES: tuple[tuple[str, str, str, tuple[Any, ...]], ...] = (
     ("access_controller", "src.access_control", "AccessController", (None, None)),
+    ("assignment_manager", "src.assignment_manager", "AssignmentManager", (None, None)),
     ("group_connector", "src.group_connector", "GroupConnector", (None, None)),
     ("message_ingestor", "src.message_ingestion", "MessageIngestor", (None,)),
     ("message_search", "src.message_search", "MessageSearch", (None,)),
+    ("study_assistant", "src.study_assistant", "StudyAssistant", (None, None)),
     ("summarizer", "src.announcement_summary", "AnnouncementSummarizer", (None, None)),
     ("urgency", "src.urgency", "UrgencyAnalyzer", (None,)),
     ("calls", "src.call_escalation", "CallEscalator", (None,)),
@@ -41,9 +43,11 @@ def _build_optional_modules(
     built: dict[str, Any] = {}
     argument_map: dict[str, tuple[Any, ...]] = {
         "access_controller": (settings, db),
+        "assignment_manager": (db, settings),
         "group_connector": (db, settings),
         "message_ingestor": (db,),
         "message_search": (db,),
+        "study_assistant": (db, settings),
         "summarizer": (settings, db),
         "urgency": (settings,),
         "calls": (settings,),
