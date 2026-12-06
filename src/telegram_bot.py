@@ -19,14 +19,14 @@ from __future__ import annotations
 
 import logging
 
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.ext import Application
 
-from src.bot_handlers import register_handlers
+from src.bot_handlers import BOT_COMMANDS, register_handlers
 from src.bot_services import BotServices, build_services
 from src.config import Settings, load_settings
 
-__all__ = ["build_application", "run"]
+__all__ = ["build_application", "missing_token_message", "run"]
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,35 @@ _MISSING_TOKEN_MESSAGE = (
     "TELEGRAM_BOT_TOKEN is not set. Export it or add it to .env "
     "(see .env.example)."
 )
+
+
+async def _post_init(app: Application) -> None:
+    """Register Telegram's native `/` command menu button on startup."""
+
+    try:
+        await app.bot.set_my_commands(
+            [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+        )
+    except Exception:
+        logger.debug("Could not register bot command menu")
+
+
+def missing_token_message(settings: Settings) -> str | None:
+    """Return the fixed missing-token message when no usable token is set.
+
+    Args:
+        settings: Runtime settings to inspect.
+
+    Returns:
+        :data:`_MISSING_TOKEN_MESSAGE` when ``settings.telegram_bot_token`` is
+        blank or whitespace-only, else ``None``. The message names the
+        environment variable and never contains a secret value.
+    """
+
+    token = getattr(settings, "telegram_bot_token", "")
+    if not token or not str(token).strip():
+        return _MISSING_TOKEN_MESSAGE
+    return None
 
 
 def build_application(
@@ -87,7 +116,14 @@ def build_application(
     app = (
         Application.builder()
         .token(resolved_token)
-        .concurrent_updates(False)
+        .connect_timeout(15.0)
+        .read_timeout(20.0)
+        .write_timeout(20.0)
+        .post_init(_post_init)
+        # Concurrent updates keep one user's slow task from blocking their
+        # next message. Task state and the shared database connection are
+        # guarded by their own per-user locks, so this is safe (debt TD-01).
+        .concurrent_updates(True)
         .build()
     )
     app.bot_data["services"] = resolved_services
@@ -110,4 +146,10 @@ def run(settings: Settings | None = None) -> None:
 
     app = build_application(settings)
     logger.info("JumnuyBot polling started")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        bot_data = getattr(app, "bot_data", None)
+        services = bot_data.get("services") if isinstance(bot_data, dict) else None
+        if services is not None and getattr(services, "db", None) is not None:
+            services.db.close()

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for a macOS LaunchAgent that supervises the JumnuyBot worker.
+
+  scripts/install_launchd.sh substitutes the three placeholder tokens below:
+  ProgramArguments[0] becomes the absolute path of the interpreter the
+  operator runs, WorkingDirectory becomes the absolute path of this checkout,
+  and the log paths become $HOME/Library/Logs/jumnuybot.
+
+  WorkingDirectory must be the repository root: src/config.py loads .env by
+  cwd-relative discovery, and .env lives at the repo root. No secret belongs
+  in this file - the bot reads the token and API keys from .env itself.
+
+  No operational setting is baked in here. launchd's EnvironmentVariables
+  reach the process before load_dotenv() runs, and python-dotenv never
+  overrides an existing variable, so a hardcoded HEALTH_PORT or JSON_LOGS here
+  would silently win over .env (health.py reads os.environ directly). Both stay
+  in .env, which is the single source of truth the rest of the repo documents.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.jumnuybot.bot</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PYTHON__</string>
+		<string>-m</string>
+		<string>src.main_bot</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>__REPO_ROOT__</string>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!-- Restart only after a non-zero exit, never after a clean exit 0. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+
+	<!-- Seconds between restarts, so a crash loop cannot hammer Telegram. -->
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- LaunchAgents get a minimal PATH; keep the interpreter's tools findable. -->
+		<key>PATH</key>
+		<string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+
+	<key>StandardOutPath</key>
+	<string>__LOG_DIR__/launchd.out.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>__LOG_DIR__/launchd.err.log</string>
+</dict>
+</plist>

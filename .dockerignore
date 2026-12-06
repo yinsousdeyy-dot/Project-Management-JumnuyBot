@@ -1,0 +1,33 @@
+# Keep the build context small and never bake local state into the image.
+.venv
+venv
+.git
+__pycache__
+*.py[cod]
+
+# Local databases, secrets and backups
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+data/
+
+# Tool caches and coverage output
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.coverage
+.coverage.*
+htmlcov
+
+# Apps and material the worker image does not need
+site/
+admin_app/
+app_pages/
+app_core/
+tests/
+streamlit_app.py
+docx/
+docs/
+.streamlit/

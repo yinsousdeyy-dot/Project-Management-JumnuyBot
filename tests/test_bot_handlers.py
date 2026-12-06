@@ -30,7 +30,9 @@ from telegram import (
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
+    ChosenInlineResultHandler,
     CommandHandler,
+    InlineQueryHandler,
     MessageHandler,
 )
 
@@ -846,6 +848,12 @@ def test_error_handler_replies_and_never_leaks_the_token(
     assert call.kwargs["text"] == bot_handlers.ERROR_TEXT
     assert token not in call.kwargs["text"]
     assert token not in caplog.text
+    # The reason must now be visible so the next incident is diagnosable, with
+    # the token masked literally even though it has an unusual shape.
+    assert "Invalid token" in caplog.text
+    assert bot_handlers._error_reason(RuntimeError(f"Invalid token: {token}"), secrets=(token,)) == (
+        "Invalid token: ***"
+    )
 
 
 def test_error_handler_tolerates_missing_update(services: Any) -> None:
@@ -888,9 +896,52 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
     for handler in app.handlers:
         if isinstance(handler, CommandHandler):
             commands.update(handler.commands)
-    assert commands == {"start", "help", "ask", "today", "authorize", "revoke"}
+    assert commands == {
+        "start",
+        "help",
+        "ask",
+        "today",
+        "week",
+        "month",
+        "authorize",
+        "revoke",
+        "menu",
+        "urgent",
+        "important",
+        "search",
+        "recap",
+        "schedule",
+        "tasks",
+        "done",
+        "assignments",
+        "deadlines",
+        "confirm",
+        "remind",
+        "explain",
+        "quiz",
+        "flashcards",
+        "decisions",
+        "assign",
+        "mytasks",
+        "callme",
+        "verify",
+        "stopcalls",
+        "purge",
+        "automation",
+        "automations",
+        "pricing",
+        "subscribe",
+        "sec",
+        "secretary",
+    }
 
     assert any(isinstance(h, ChatMemberHandler) for h in app.handlers)
     assert any(isinstance(h, CallbackQueryHandler) for h in app.handlers)
     assert any(isinstance(h, MessageHandler) for h in app.handlers)
+    assert [h.callback for h in app.handlers if isinstance(h, InlineQueryHandler)] == [
+        bot_handlers.on_inline_query
+    ]
+    assert [
+        h.callback for h in app.handlers if isinstance(h, ChosenInlineResultHandler)
+    ] == [bot_handlers.on_chosen_inline_result]
     assert app.error_handlers == [bot_handlers.on_error]

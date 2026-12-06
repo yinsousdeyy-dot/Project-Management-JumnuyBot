@@ -144,6 +144,12 @@ def test_main_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
 
     calls: list[bool] = []
     monkeypatch.setattr(main_bot, "run", lambda: calls.append(True))
+    # A token must be present, otherwise main() stops before run() with exit 2.
+    monkeypatch.setattr(
+        main_bot,
+        "load_settings",
+        lambda: _offline_settings(telegram_bot_token=_TEST_TOKEN),
+    )
 
     assert main_bot.main() == 0
     assert calls == [True]

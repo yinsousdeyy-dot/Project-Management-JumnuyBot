@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How it works — JumnuyBot</title>
+  <meta name="description" content="Add the bot, let an admin authorize the group, ask in Khmer or English, and let reminders handle the deadlines. Two minutes, consent first.">
+  <meta property="og:title" content="How it works — JumnuyBot">
+  <meta property="og:description" content="Add the bot, let an admin authorize the group, ask in Khmer or English, and let reminders handle the deadlines. Two minutes, consent first.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="how-it-works.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" aria-current="page" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <div class="page-head">
+      <span class="eyebrow" data-i18n="nav.how">How it works</span>
+      <h1 data-i18n="how.h1">From who added a bot? to answers in two minutes</h1>
+      <p class="lead" data-i18n="how.lead">JumnuyBot is deliberately quiet. It does nothing until an admin says yes, and it can stop on one command.</p>
+    </div>
+
+    <section class="section-tight" aria-label="Setup steps">
+      <ol class="grid grid-2 steps-list">
+        <li class="card">
+          <span class="card-number" aria-hidden="true" data-i18n="num.1">1</span>
+          <h2 data-i18n="how.step1.title">1. Add the bot</h2>
+          <p data-i18n="how.step1.body">In your class group, open the member list and search for @jumnuybot. Add it like any other member.</p>
+          <p class="small muted" data-i18n="how.step1.detail">No phone number, no app, no new account. The bot stores the group ID and title so it can be authorized later.</p>
+        </li>
+        <li class="card">
+          <span class="card-number" aria-hidden="true" data-i18n="num.2">2</span>
+          <h2 data-i18n="how.step2.title">2. An admin authorizes</h2>
+          <p data-i18n="how.step2.body">Telegram shows an Approve button when the bot is added. Tapping it — or sending /authorize — is the consent step.</p>
+          <p class="small muted" data-i18n="how.step2.detail">Until then the bot refuses to read or answer. After approval it confirms the retention window and how to stop.</p>
+        </li>
+        <li class="card">
+          <span class="card-number" aria-hidden="true" data-i18n="num.3">3</span>
+          <h2 data-i18n="how.step3.title">3. Ask anything</h2>
+          <p data-i18n="how.step3.body">Mention @jumnuybot or use /ask. Every answer cites the sender, the time and a link to the original message.</p>
+          <p class="small muted" data-i18n="how.step3.detail">Khmer queries and Khmer digits are supported. If the archive is ambiguous, the bot says so instead of guessing.</p>
+        </li>
+        <li class="card">
+          <span class="card-number" aria-hidden="true" data-i18n="num.4">4</span>
+          <h2 data-i18n="how.step4.title">4. Let reminders do the rest</h2>
+          <p data-i18n="how.step4.body">/schedule, /remind and detected deadlines feed a shared task list. /today gives the five-line recap.</p>
+          <p class="small muted" data-i18n="how.step4.detail">Critical tasks can escalate to a phone call after you opt in with /callme and verify the number.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="section" aria-labelledby="consent-title">
+      <div class="trust-panel">
+        <h2 id="consent-title" data-i18n="how.consent.title">What authorize actually means</h2>
+        <p data-i18n="how.consent.body">Consent is per group, checked on every read, and revocable by any admin. The bot cannot answer a group that has not approved it — not even its own welcome message.</p>
+        <ul class="trust-points">
+          <li><span class="tick" aria-hidden="true">✓</span><span data-i18n="how.consent.1">Nothing is read before /authorize.</span></li>
+          <li><span class="tick" aria-hidden="true">✓</span><span data-i18n="how.consent.2">/revoke stops ingestion immediately.</span></li>
+          <li><span class="tick" aria-hidden="true">✓</span><span data-i18n="how.consent.3">/purge deletes stored messages beyond the retention window.</span></li>
+          <li><span class="tick" aria-hidden="true">✓</span><span data-i18n="how.consent.4">Admins see whether the bot is on; they do not see another student's private archive.</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="day-title">
+      <div class="section-head">
+        <h2 id="day-title" data-i18n="how.day.title">A Tuesday in the life</h2>
+      </div>
+      <div class="grid grid-2">
+        <article class="card">
+          <span class="price-name" data-i18n="how.day.1.time">08:40</span>
+          <p data-i18n="how.day.1.text">The lecturer moves the lab to Room B. Sixty replies bury it by lunch.</p>
+        </article>
+        <article class="card">
+          <span class="price-name" data-i18n="how.day.2.time">12:10</span>
+          <p data-i18n="how.day.2.text">A student asks /ask where is the lab today? The bot cites the 08:40 message.</p>
+        </article>
+        <article class="card">
+          <span class="price-name" data-i18n="how.day.3.time">16:00</span>
+          <p data-i18n="how.day.3.text">/today gives three bullets: room change, lab 4 deadline, group meeting.</p>
+        </article>
+        <article class="card">
+          <span class="price-name" data-i18n="how.day.4.time">21:00</span>
+          <p data-i18n="how.day.4.text">A reminder fires for tomorrow's 17:00 deadline. The critical call is optional.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="cta-band">
+        <h2 data-i18n="how.ready.title">See it for yourself</h2>
+        <p data-i18n="how.ready.body">The demo is a scripted minute. The docs list every command with a Khmer and English example.</p>
+        <div class="btn-row center">
+          <a class="btn btn-primary" href="demo.html" data-i18n="cta.try_demo">Try the demo</a>
+          <a class="btn btn-secondary" href="docs.html" data-i18n="how.next">See the commands</a>
+          <a class="btn btn-telegram" data-tg-link="startgroup" data-i18n="cta.add_group">Add to my group</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain" data-i18n="common.telegram">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="footer.contact">Questions? Message @jumnuybot on Telegram.</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+# Production compose file for the JumnuyBot worker (Phase A).
+#
+#   docker compose up -d --build           # worker only
+#   docker compose --profile admin up -d   # worker + admin console
+#
+# The SQLite file lives in ./data on the host so hot backups and the read-only
+# admin console can reach it without exec'ing into the container.
+services:
+  bot:
+    build: .
+    image: jumnuybot-worker:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Absolute in-container path; the host directory is bind-mounted below.
+      DATABASE_PATH: /data/jumnuybot.db
+      HEALTH_PORT: "8080"
+    volumes:
+      - ./data:/data
+    # The health endpoint is reachable inside the compose network. Uncomment to
+    # expose it to the host (or put a reverse proxy in front of it).
+    # ports:
+    #   - "8080:8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8080/health/live', timeout=4).read()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Admin console (read-only over the same database), pinned to Python 3.12.
+  # It is commented out on purpose and also guarded by `profiles: ["admin"]`,
+  # so a plain `docker compose up` never starts it. Uncomment the block, then:
+  #
+  #   docker compose --profile admin up -d admin
+  #
+  # admin:
+  #   profiles: ["admin"]
+  #   image: python:3.12-slim
+  #   restart: unless-stopped
+  #   working_dir: /app
+  #   env_file:
+  #     - .env
+  #   environment:
+  #     JUMNUY_ADMIN_ENABLED: "1"
+  #     DATABASE_PATH: /data/jumnuybot.db
+  #   command: >-
+  #     sh -c "pip install --no-cache-dir -r requirements.txt &&
+  #     python -m streamlit run admin_app/main.py
+  #     --server.address 0.0.0.0 --server.port 8501"
+  #   volumes:
+  #     - ./:/app
+  #     - ./data:/data
+  #   ports:
+  #     - "8501:8501"

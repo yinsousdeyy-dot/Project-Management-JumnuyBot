@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Placeholder domain: replace https://jumnuybot.example with your real domain before deploy. -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://jumnuybot.example/index.html</loc></url>
+  <url><loc>https://jumnuybot.example/how-it-works.html</loc></url>
+  <url><loc>https://jumnuybot.example/pricing.html</loc></url>
+  <url><loc>https://jumnuybot.example/for-universities.html</loc></url>
+  <url><loc>https://jumnuybot.example/docs.html</loc></url>
+  <url><loc>https://jumnuybot.example/demo.html</loc></url>
+  <url><loc>https://jumnuybot.example/about.html</loc></url>
+  <url><loc>https://jumnuybot.example/privacy.html</loc></url>
+  <url><loc>https://jumnuybot.example/terms.html</loc></url>
+  <url><loc>https://jumnuybot.example/status.html</loc></url>
+  <url><loc>https://jumnuybot.example/changelog.html</loc></url>
+</urlset>

@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JumnuyBot — your class group, searchable</title>
+  <meta name="description" content="A consent-first Telegram assistant for student groups: cited answers from the class chat, daily digests, deadline reminders and calls for critical tasks.">
+  <meta property="og:title" content="JumnuyBot — your class group, searchable">
+  <meta property="og:description" content="A consent-first Telegram assistant for student groups: cited answers from the class chat, daily digests, deadline reminders and calls for critical tasks.">
+  <meta property="og:type" content="website">
+  <link rel="alternate" hreflang="en" href="index.html">
+  <link rel="alternate" hreflang="km" href="index.html?lang=km">
+  <link rel="canonical" href="index.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231f4fd8'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='15' font-weight='bold' fill='white' text-anchor='middle'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">
+        <span class="brand-mark" aria-hidden="true">J</span>
+        <span data-i18n="meta.brand">JumnuyBot</span>
+      </a>
+
+      <div class="header-tools">
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span aria-hidden="true">☰</span>
+          <span data-i18n="common.menu">Menu</span>
+        </button>
+        <button class="lang-toggle" type="button" data-target="km" lang="km" aria-label="Switch to Khmer">ខ្មែរ</button>
+      </div>
+
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" aria-current="page" data-i18n="nav.home">Home</a></li>
+          <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+          <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+          <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+          <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <span class="eyebrow" data-i18n="home.hero.eyebrow">Telegram assistant for student groups</span>
+          <h1 data-i18n="home.hero.title">JumnuyBot</h1>
+          <p class="hero-promise" data-i18n="home.hero.promise">Never miss what your class group said — and never miss a deadline again — without leaving Telegram.</p>
+          <p class="hero-sub" data-i18n="home.hero.sub">One bot that remembers the group chat, answers with receipts, and rings you before a critical deadline.</p>
+
+          <div class="btn-row">
+            <a class="btn btn-primary" href="#demo" data-i18n="cta.try_demo">Try the demo</a>
+            <a class="btn btn-telegram" data-tg-link="startgroup" data-i18n="cta.add_group">Add to my group</a>
+          </div>
+          <p class="hero-note" data-i18n="home.hero.note">No app to install. No card to start. Works in Khmer and English.</p>
+        </div>
+
+        <div class="phone" role="img" aria-label="Simulated chat: a student asks &quot;Did anyone catch the lab 4 deadline?&quot; and the bot answers &quot;Lab 4 is due Fri 10 Dec, 17:00 ICT&quot; with the original message from Dara at 14:02 ICT." data-i18n-attr="aria-label" data-i18n="home.hero.mock.aria">
+          <div class="phone-screen">
+            <div class="chat-top">
+              <span class="chat-avatar" aria-hidden="true">Y2</span>
+              <span>
+                <span class="chat-title" data-i18n="home.hero.mock.group">Year 2 CS — Section B</span>
+                <span class="chat-subtitle" data-i18n="nav.demo">Demo</span>
+              </span>
+            </div>
+            <div class="chat-body">
+              <span class="chat-pill" data-i18n="home.hero.mock.badge">demo</span>
+
+              <div class="bubble out">
+                <span data-i18n="home.hero.mock.q">Did anyone catch the lab 4 deadline?</span>
+                <span class="meta" data-i18n="home.hero.mock.t1">14:01 ICT</span>
+              </div>
+
+              <div class="bubble">
+                <span class="sender"><span class="bot-avatar" aria-hidden="true">J</span>JumnuyBot</span>
+                <span data-i18n="home.hero.mock.a">Lab 4 is due Fri 10 Dec, 17:00 ICT.</span>
+                <span class="cite">
+                  <span data-i18n="home.hero.mock.cite">Dara · 1 Dec, 14:02 ICT</span>
+                  <a href="demo.html" data-i18n="home.hero.mock.link">Open original</a>
+                </span>
+                <span class="meta" data-i18n="home.hero.mock.t2">14:02 ICT</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="demo" aria-labelledby="demo-title">
+      <div class="wrap">
+        <div class="card">
+          <h2 id="demo-title" data-i18n="home.demo.title">See it before you add it</h2>
+          <p data-i18n="home.demo.body">A 60-second, six-step simulation: add the bot, grant consent, ask a question, hit a conflicting deadline, watch a critical call, and get the day back in five lines.</p>
+          <p class="small muted" data-i18n="home.demo.note">Simulated conversation. No real messages, no login.</p>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="demo.html" data-i18n="home.demo.cta">Open the full demo</a>
+            <a class="btn btn-secondary" href="how-it-works.html" data-i18n="nav.how">How it works</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="how-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="how-title" data-i18n="home.how.title">How it works</h2>
+          <p class="lead" data-i18n="home.how.sub">Four steps, about two minutes, one admin approval.</p>
+        </div>
+
+        <div class="grid grid-4 grid-steps">
+          <article class="card">
+            <span class="card-number" aria-hidden="true" data-i18n="num.1">1</span>
+            <h3 data-i18n="home.how.1.title">Add</h3>
+            <p data-i18n="home.how.1.body">Add @jumnuybot to your class group from Telegram's member list.</p>
+          </article>
+          <article class="card">
+            <span class="card-number" aria-hidden="true" data-i18n="num.2">2</span>
+            <h3 data-i18n="home.how.2.title">Authorize</h3>
+            <p data-i18n="home.how.2.body">An admin taps Approve or sends /authorize. Nothing is read before that.</p>
+          </article>
+          <article class="card">
+            <span class="card-number" aria-hidden="true" data-i18n="num.3">3</span>
+            <h3 data-i18n="home.how.3.title">Ask</h3>
+            <p data-i18n="home.how.3.body">Ask in Khmer or English and get an answer with the original message linked.</p>
+          </article>
+          <article class="card">
+            <span class="card-number" aria-hidden="true" data-i18n="num.4">4</span>
+            <h3 data-i18n="home.how.4.title">Remind</h3>
+            <p data-i18n="home.how.4.body">Deadlines become reminders — and critical ones can ring your phone.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" aria-labelledby="features-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="features-title" data-i18n="home.features.title">What it does</h2>
+          <p class="lead" data-i18n="home.features.sub">Six jobs a class group actually needs.</p>
+        </div>
+
+        <div class="grid grid-3">
+          <article class="card">
+            <span class="icon" aria-hidden="true">⌕</span>
+            <h3 data-i18n="home.features.1.title">Ask and search</h3>
+            <p data-i18n="home.features.1.body">Find the one message that mattered, with sender, time and a t.me link.</p>
+          </article>
+          <article class="card">
+            <span class="icon" aria-hidden="true">≡</span>
+            <h3 data-i18n="home.features.2.title">Digests</h3>
+            <p data-i18n="home.features.2.body">/today, /week and /month turn 200 unread messages into five bullets.</p>
+          </article>
+          <article class="card">
+            <span class="icon" aria-hidden="true">⏰</span>
+            <h3 data-i18n="home.features.3.title">Deadlines and calls</h3>
+            <p data-i18n="home.features.3.body">Detected dates become reminders; critical tasks can escalate to a phone call.</p>
+          </article>
+          <article class="card">
+            <span class="icon" aria-hidden="true">✎</span>
+            <h3 data-i18n="home.features.4.title">Study companion</h3>
+            <p data-i18n="home.features.4.body">/explain, /quiz and /flashcards work from your own course notes.</p>
+          </article>
+          <article class="card">
+            <span class="icon" aria-hidden="true">↺</span>
+            <h3 data-i18n="home.features.5.title">Follow-up memory</h3>
+            <p data-i18n="home.features.5.body">Remind me to reply to Dara — tracked until you press Replied.</p>
+          </article>
+          <article class="card">
+            <span class="icon" aria-hidden="true">⚙</span>
+            <h3 data-i18n="home.features.6.title">Group automation</h3>
+            <p data-i18n="home.features.6.body">Welcome messages, rules and admin actions that run without a moderator.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="trust-title">
+      <div class="wrap">
+        <div class="trust-panel trust-grid">
+          <div>
+            <h2 id="trust-title" data-i18n="home.trust.title">Consent is the first feature</h2>
+            <p data-i18n="home.trust.body">Nothing is read until an admin runs /authorize. /revoke stops it immediately. Students can export or delete their own archive.</p>
+            <div class="btn-row">
+              <a class="btn btn-secondary" href="privacy.html" data-i18n="home.trust.link">Read the privacy promise</a>
+            </div>
+          </div>
+          <ul class="trust-points">
+            <li>
+              <span class="tick" aria-hidden="true">✓</span>
+              <span>
+                <strong data-i18n="home.trust.1.title">Silent by default</strong>
+                <span data-i18n="home.trust.1.body">Adding the bot stores a group ID and title — not messages.</span>
+              </span>
+            </li>
+            <li>
+              <span class="tick" aria-hidden="true">✓</span>
+              <span>
+                <strong data-i18n="home.trust.2.title">One command to stop</strong>
+                <span data-i18n="home.trust.2.body">/revoke halts ingestion; /purge deletes what is stored.</span>
+              </span>
+            </li>
+            <li>
+              <span class="tick" aria-hidden="true">✓</span>
+              <span>
+                <strong data-i18n="home.trust.3.title">No selling, no ads</strong>
+                <span data-i18n="home.trust.3.body">Your messages are never sold or used for advertising.</span>
+              </span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" aria-labelledby="pricing-teaser-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="pricing-teaser-title" data-i18n="home.pricing.title">Pricing that starts at free</h2>
+          <p class="lead" data-i18n="home.pricing.sub">Search and daily digests cost nothing. Pay only for scale.</p>
+        </div>
+
+        <div class="grid grid-4 price-grid">
+          <article class="card price-card">
+            <span class="price-name" data-i18n="home.pricing.1.name">Free</span>
+            <span class="price-tag" data-i18n="home.pricing.1.price">$0</span>
+            <p data-i18n="home.pricing.1.body">Search plus daily digests, 90-day history, 30 AI actions a month.</p>
+          </article>
+          <article class="card price-card">
+            <span class="price-name" data-i18n="home.pricing.2.name">Pro Student</span>
+            <span class="price-tag" data-i18n="home.pricing.2.price">$1.99/mo</span>
+            <p data-i18n="home.pricing.2.body">Full history, unlimited reminders, 300 AI actions, two calls a month.</p>
+          </article>
+          <article class="card price-card">
+            <span class="price-name" data-i18n="home.pricing.3.name">Group Plus</span>
+            <span class="price-tag" data-i18n="home.pricing.3.price">$4.99/mo per group</span>
+            <p data-i18n="home.pricing.3.body">Shared assignment board, admin analytics and a two-year archive.</p>
+          </article>
+          <article class="card price-card">
+            <span class="price-name" data-i18n="home.pricing.4.name">University</span>
+            <span class="price-tag" data-i18n="home.pricing.4.price">$1–3/student/yr</span>
+            <p data-i18n="home.pricing.4.body">SSO, web admin, retention controls, export and an SLA.</p>
+          </article>
+        </div>
+
+        <div class="btn-row">
+          <a class="btn btn-secondary" href="pricing.html" data-i18n="home.pricing.link">Compare every limit</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <div class="cta-band">
+          <h2 data-i18n="home.final.title">Add it. Authorize it. Stop scrolling.</h2>
+          <p data-i18n="home.final.body">Setup takes two minutes and one admin approval. The free tier needs no card.</p>
+          <div class="btn-row center">
+            <a class="btn btn-telegram" data-tg-link="startgroup" data-i18n="cta.add_group">Add to my group</a>
+            <a class="btn btn-secondary" href="demo.html" data-i18n="cta.try_demo">Try the demo</a>
+          </div>
+          <p class="small muted" data-i18n="home.final.note">Try the six-step demo first — it is the fastest way to see the consent model.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="index.html">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <span data-i18n="meta.brand">JumnuyBot</span>
+          </a>
+          <p class="footer-tagline" data-i18n="footer.tagline">A quieter Telegram for class groups. Consent first, citations always.</p>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_product">Product</h3>
+          <ul>
+            <li><a href="how-it-works.html" data-i18n="nav.how">How it works</a></li>
+            <li><a href="demo.html" data-i18n="nav.demo">Demo</a></li>
+            <li><a href="docs.html" data-i18n="nav.docs">Docs</a></li>
+            <li><a href="pricing.html" data-i18n="nav.pricing">Pricing</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_company">Company</h3>
+          <ul>
+            <li><a href="about.html" data-i18n="nav.about">About</a></li>
+            <li><a href="for-universities.html" data-i18n="nav.universities">For universities</a></li>
+            <li><a href="status.html" data-i18n="nav.status">Status</a></li>
+            <li><a href="changelog.html" data-i18n="nav.changelog">Changelog</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="nav.footer_legal">Legal</h3>
+          <ul>
+            <li><a href="privacy.html" data-i18n="nav.privacy">Privacy</a></li>
+            <li><a href="terms.html" data-i18n="nav.terms">Terms</a></li>
+            <li><a data-tg-link="plain" data-i18n="common.telegram">Telegram</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">© 2026 JumnuyBot. A student project.</span>
+        <span data-i18n="footer.note">Built for Cambodian university students. Billing is in USD; riel figures are approximate.</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>
