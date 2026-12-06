@@ -8,11 +8,13 @@ budget window is deterministic.
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from telegram import Chat, Message, Update, User
 
 from src import bot_handlers
@@ -552,5 +554,113 @@ def test_callme_and_verify_handlers_wire_the_flow_end_to_end() -> None:
         assert "verified" in sent[1].lower()
         assert "removed" in sent[2].lower()
         assert database.get_user_phone(USER_ID) is None
+    finally:
+        database.close()
+
+
+# ---------------------------------------------------------------------------
+# Shared-lock safety (BotServices.call)
+# ---------------------------------------------------------------------------
+
+
+def test_call_runs_under_the_lock_and_releases_it() -> None:
+    """A normal call holds the lock only while it runs."""
+
+    database = Database(":memory:")
+    services = build_services(make_settings(), db=database)
+    calls: list[int] = []
+
+    def work() -> str:
+        assert services.lock.locked(), "fn must run while the lock is held"
+        calls.append(1)
+        return "ok"
+
+    try:
+        result = asyncio.run(services.call(work))
+    finally:
+        database.close()
+
+    assert result == "ok"
+    assert calls == [1]
+    assert not services.lock.locked()
+
+
+def test_cancelled_call_does_not_strand_the_lock() -> None:
+    """Cancelling the awaiting task must not leave the lock held forever."""
+
+    database = Database(":memory:")
+    services = build_services(make_settings(), db=database)
+    started = threading.Event()
+    release = threading.Event()
+
+    async def settle() -> None:
+        """Wait (bounded) for an abandoned worker thread to release."""
+
+        for _ in range(200):
+            if not services.lock.locked():
+                return
+            await asyncio.sleep(0.01)
+
+    def slow() -> str:
+        started.set()
+        release.wait(timeout=5)
+        return "done"
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(services.call(slow))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        # Give the abandoned worker thread time to finish and release.
+        await settle()
+
+    try:
+        asyncio.run(scenario())
+
+        assert not services.lock.locked(), "the lock was stranded by cancellation"
+
+        # The service must still be usable afterwards.
+        assert asyncio.run(services.call(lambda: "after")) == "after"
+    finally:
+        database.close()
+
+
+def test_cancelled_call_waiting_for_the_lock_does_not_strand_it() -> None:
+    """The original bug: a cancel while the acquire is still pending.
+
+    ``BotServices.call`` used to await ``lock.acquire`` in one worker thread
+    and only enter its ``try`` afterwards. Cancelling in that gap left the
+    lock taken with no owner left to release it, so every later call blocked
+    forever -- and a scheduled reminder_tick that never returned was what
+    stalled SIGTERM shutdown. Acquire and release now share one worker thread.
+    """
+
+    database = Database(":memory:")
+    services = build_services(make_settings(), db=database)
+
+    async def scenario() -> None:
+        # Stand in for a long call already holding the lock.
+        services.lock.acquire()
+        task = asyncio.ensure_future(services.call(lambda: "never runs"))
+        # The call's worker thread is now blocked inside ``lock.acquire``.
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Unblock the orphaned acquire so the held lock can be handed over.
+        await asyncio.to_thread(services.lock.release)
+        for _ in range(200):
+            if not services.lock.locked():
+                return
+            await asyncio.sleep(0.01)
+
+    try:
+        asyncio.run(scenario())
+
+        assert not services.lock.locked(), "the lock was stranded by cancellation"
+        assert asyncio.run(services.call(lambda: "after")) == "after"
     finally:
         database.close()

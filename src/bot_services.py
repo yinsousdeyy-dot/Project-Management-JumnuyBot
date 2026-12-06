@@ -280,11 +280,15 @@ class BotServices:
             with quota_subject(subject):
                 return await self.call_net(fn, *args, **kwargs)
 
-        await asyncio.to_thread(self.lock.acquire)
-        try:
-            return await asyncio.to_thread(fn, *args, **kwargs)
-        finally:
-            self.lock.release()
+        # Acquire and release inside one worker thread so cancellation can never
+        # strand the lock: a cancelled await abandons the thread, which still
+        # releases the lock when ``fn`` returns. Acquiring in a separate await
+        # could cancel after the lock was taken but before this ``try`` began.
+        def _run_locked() -> Any:
+            with self.lock:
+                return fn(*args, **kwargs)
+
+        return await asyncio.to_thread(_run_locked)
 
     async def call_net(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run a blocking network call in a worker thread without the lock.
