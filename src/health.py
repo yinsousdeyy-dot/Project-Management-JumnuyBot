@@ -42,6 +42,8 @@ __all__ = [
     "HealthProbe",
     "collect_health",
     "handle_health",
+    "last_tick_at",
+    "record_tick",
     "render_json",
     "serve_health",
     "start_health_server",
@@ -57,6 +59,38 @@ _SCHEMA_QUERY = (
     "SELECT name FROM sqlite_master "
     "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
 )
+
+#: Latest scheduler tick seen by this process. The JobQueue writes it from the
+#: event loop; the health server reads it from its own thread. A single
+#: immutable ``datetime`` reference is replaced atomically under CPython, so
+#: the lock only keeps the compare-and-set from losing an out-of-order write.
+_last_tick: datetime | None = None
+_last_tick_lock = threading.Lock()
+
+
+def record_tick(now: datetime | None = None) -> None:
+    """Remember that the scheduler just ran a tick.
+
+    Args:
+        now: Tick time; defaults to the current UTC time. A value older than
+            the stored one is ignored so two concurrent jobs can never move the
+            registry backwards.
+    """
+
+    global _last_tick
+    moment = now if now is not None else datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    with _last_tick_lock:
+        if _last_tick is None or moment > _last_tick:
+            _last_tick = moment
+
+
+def last_tick_at() -> datetime | None:
+    """Return the most recent recorded tick, or ``None`` before the first one."""
+
+    with _last_tick_lock:
+        return _last_tick
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +271,9 @@ def _probe(db_path: str) -> dict[str, Any]:
         settings: Any = load_settings()
     except Exception:  # noqa: BLE001 - a malformed environment is not fatal
         settings = None
-    return collect_health(_ReadOnlyDatabase(db_path), settings)
+    return collect_health(
+        _ReadOnlyDatabase(db_path), settings, last_tick_at=last_tick_at()
+    )
 
 
 class HealthProbe:

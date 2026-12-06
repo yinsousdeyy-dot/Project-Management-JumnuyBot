@@ -14,15 +14,45 @@ recording helpers swallow storage errors.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from src.config import Database, Settings
 
-__all__ = ["DEFAULT_AI_DAILY_QUOTA", "UsageMeter"]
+__all__ = ["DEFAULT_AI_DAILY_QUOTA", "UsageMeter", "quota_subject"]
 
 #: Fallback daily per-user allowance when no settings object supplies one.
 DEFAULT_AI_DAILY_QUOTA = 60
+
+#: Whose quota the model call in flight is charged against. The dispatcher
+#: (:meth:`src.bot_services.BotServices.call`) sets it while a gated AI call
+#: runs, so a feature that records with an unknown user id still lands on the
+#: requester instead of the anonymous ``0`` row. ``asyncio.to_thread`` copies
+#: the context into the worker thread and every request task has its own
+#: context, so concurrent chats never see each other's subject.
+_QUOTA_SUBJECT: ContextVar[int | None] = ContextVar("ai_usage_quota_subject", default=None)
+
+
+@contextmanager
+def quota_subject(user_id: int | None) -> Iterator[None]:
+    """Attribute usage recorded inside the block to ``user_id``.
+
+    Args:
+        user_id: Telegram user charged for the AI call in flight, or ``None``
+            to leave attribution untouched.
+    """
+
+    if user_id is None:
+        yield
+        return
+    token = _QUOTA_SUBJECT.set(int(user_id))
+    try:
+        yield
+    finally:
+        _QUOTA_SUBJECT.reset(token)
+
 
 _TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -67,8 +97,10 @@ class UsageMeter:
         db: Shared storage handle. The ``usage_events`` table and its index are
             created (idempotently) in the constructor.
         settings: Optional runtime settings supplying
-            ``ai_daily_quota_per_user``. A non-positive value disables the cap;
-            when settings are omitted the compiler default applies.
+            ``ai_daily_quota_per_user``. A value of ``0`` (or any negative
+            number, or an explicit ``None``) disables the cap -- that is,
+            unlimited -- while omitting ``settings`` entirely falls back to
+            :data:`DEFAULT_AI_DAILY_QUOTA`.
 
     A ``UsageMeter`` performs no I/O beyond its own table creation, so building
     :class:`~src.bot_services.BotServices` stays network-free.
@@ -77,10 +109,19 @@ class UsageMeter:
     def __init__(self, db: Database, settings: Settings | None = None) -> None:
         self.db = db
         self.settings = settings
-        configured = getattr(settings, "ai_daily_quota_per_user", None)
-        self.quota = (
-            DEFAULT_AI_DAILY_QUOTA if configured is None else int(configured)
-        )
+        if settings is None:
+            self.quota = DEFAULT_AI_DAILY_QUOTA
+        else:
+            configured = getattr(
+                settings, "ai_daily_quota_per_user", DEFAULT_AI_DAILY_QUOTA
+            )
+            if configured is None:
+                # An explicit ``None`` is the documented way to disable the cap.
+                configured = 0
+            try:
+                self.quota = int(configured)
+            except (TypeError, ValueError):  # pragma: no cover - load_settings coerces
+                self.quota = DEFAULT_AI_DAILY_QUOTA
         self.db.execute(_TABLE_SQL)
         self.db.execute(_INDEX_SQL)
 
@@ -103,7 +144,9 @@ class UsageMeter:
         Args:
             user_id: Telegram user the generation is attributed to. ``0`` when
                 the calling layer has no user context (for example the
-                summarizer, which only sees stored messages).
+                summarizer, which only sees stored messages). A falsy value is
+                upgraded to the subject of the AI dispatch in flight, so a
+                gated call is always charged to its requester.
             group_id: Telegram chat the generation served, ``0`` when unknown.
             kind: Feature label such as ``"announcement_summary"``.
             tokens_in: Estimated prompt tokens.
@@ -125,7 +168,7 @@ class UsageMeter:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    int(user_id or 0),
+                    int(user_id or _QUOTA_SUBJECT.get() or 0),
                     int(group_id or 0),
                     str(kind or ""),
                     str(model or ""),
@@ -168,6 +211,11 @@ class UsageMeter:
     ) -> tuple[bool, str]:
         """Return whether ``user_id`` may make another AI request today.
 
+        Only events whose ``occurred_at`` date (UTC) equals today's UTC date
+        are counted, so the allowance resets at midnight UTC. This method is a
+        pure read: it never records an allowed or a denied attempt, because
+        recording is owned by the feature that actually calls the model.
+
         Args:
             user_id: Telegram user identifier.
             now: Optional reference instant; defaults to the current UTC time.
@@ -175,7 +223,8 @@ class UsageMeter:
         Returns:
             ``(True, "")`` while the daily allowance has room, otherwise
             ``(False, reason)`` with a user-facing, secret-free reason. A
-            non-positive quota disables the cap and always allows.
+            quota of ``0``, a negative quota, or an explicit ``None`` means
+            unlimited and always allows.
         """
 
         if self.quota <= 0:
@@ -184,7 +233,25 @@ class UsageMeter:
         used = self.daily_count(user_id, day)
         if used < self.quota:
             return True, ""
-        return False, (
+        return False, self._limit_reason()
+
+    def limit_reply(self) -> str:
+        """Return the user-facing reply for an exhausted daily allowance.
+
+        The text names the cap, says when the allowance resets, and points at
+        ``/subscribe`` so a heavy user can raise it. It never contains
+        credentials or another user's data.
+        """
+
+        return (
+            f"You've used today's AI limit ({self.quota}). "
+            "Try again after midnight UTC, or /subscribe for a higher plan."
+        )
+
+    def _limit_reason(self) -> str:
+        """Return the ``allow`` denial reason (kept for older callers)."""
+
+        return (
             f"Daily AI limit reached ({self.quota} requests per day). "
             "Please try again tomorrow."
         )

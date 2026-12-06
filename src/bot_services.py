@@ -31,10 +31,10 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, get_origin, get_type_hints
 
 from src.access_control import AccessController
-from src.ai_usage import UsageMeter
+from src.ai_usage import UsageMeter, quota_subject
 from src.announcement_summary import AnnouncementSummarizer
 from src.assignment_manager import AssignmentManager, ReminderScheduler
 from src.call_escalation import CallEscalator
@@ -60,6 +60,11 @@ NETWORK_CALLABLES: frozenset[str] = frozenset(
     }
 )
 
+#: The subset of :data:`NETWORK_CALLABLES` that spends hosted-model budget and
+#: is therefore charged against the per-user daily AI quota. ``CallEscalator``
+#: is deliberately absent: placing a phone call is not an AI request.
+AI_CALLABLES: frozenset[str] = NETWORK_CALLABLES - {"CallEscalator"}
+
 #: Fallback AI timeout when settings do not carry ``ai_timeout_seconds``.
 DEFAULT_AI_TIMEOUT_SECONDS = 45
 
@@ -78,6 +83,91 @@ def _is_network(fn: Callable[..., Any]) -> bool:
     if owner is None:
         return False
     return any(klass.__name__ in NETWORK_CALLABLES for klass in type(owner).__mro__)
+
+
+def _is_ai(fn: Callable[..., Any]) -> bool:
+    """Return whether ``fn`` is a bound method that spends hosted-model budget.
+
+    Same structural detection as :func:`_is_network`, restricted to
+    :data:`AI_CALLABLES`, so phone-call escalation stays exempt from the AI
+    quota while every model-backed feature is charged.
+    """
+
+    owner = getattr(fn, "__self__", None)
+    if owner is None:
+        return False
+    return any(klass.__name__ in AI_CALLABLES for klass in type(owner).__mro__)
+
+
+def _charged_user_id(
+    explicit: int | None, kwargs: dict[str, Any]
+) -> int | None:
+    """Resolve whose quota an AI call is charged against, if anyone's.
+
+    The explicit ``user_id`` keyword wins. Otherwise the callers that already
+    carry an owner -- the private-chat study commands pass
+    ``owner_user_id=...`` -- are honoured, followed by an explicit ``chat_id``
+    when it is a positive Telegram user id (private chats use the user's own
+    id as the chat id). A call with no attributable user is not blocked.
+    """
+
+    if explicit is not None:
+        try:
+            return int(explicit)
+        except (TypeError, ValueError):
+            return None
+    for key in ("owner_user_id", "user_id", "chat_id"):
+        value = kwargs.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if value > 0:
+            return int(value)
+    return None
+
+
+def _denial_result(
+    fn: Callable[..., Any],
+    reply: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Shape a quota refusal like whatever ``fn`` normally returns.
+
+    Callers consume ``call()``'s result directly -- ``result.get("reply")``
+    for dict-returning AI features, a plain string for the study assistant and
+    ``(id, reply)`` for uploads -- so the refusal must keep that shape instead
+    of raising. A service may override the default with a ``quota_denied``
+    method (see :meth:`~src.urgency.UrgencyAnalyzer.quota_denied`), which is
+    consulted first because its built object is richer than any reply: the
+    urgency verdict still carries a real priority for the assistant's own
+    rendering.
+    """
+
+    builder = getattr(getattr(fn, "__self__", None), "quota_denied", None)
+    if callable(builder):
+        return builder(reply, *args, **kwargs)
+
+    try:
+        annotation: Any = get_type_hints(fn).get("return")
+    except Exception:  # noqa: BLE001 - unresolvable hints fall back to str
+        annotation = None
+    origin = get_origin(annotation)
+    if annotation is dict or origin is dict:
+        return {
+            "reply": reply,
+            "summary": reply,
+            "sources": [],
+            "uncertain": False,
+            "used_ai": False,
+            "ai_failed": True,
+        }
+    if annotation is tuple or origin is tuple:
+        return (None, reply)
+    if annotation is list or origin is list:
+        # ``/mytasks`` and document listings iterate rows of dicts; a string
+        # would blow up on ``row.get``. An empty list keeps them running.
+        return []
+    return reply
 
 
 @dataclass
@@ -123,13 +213,33 @@ class BotServices:
     usage: UsageMeter | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    async def call(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        user_id: int | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Run blocking ``fn(*args, **kwargs)`` in a worker thread under a lock.
 
         Bound methods of the AI/Twilio services (see :data:`NETWORK_CALLABLES`)
         are transparently routed to :meth:`call_net`, so existing handler code
         keeps one entry point while slow gateway calls no longer block database
         work for other chats.
+
+        This is also the single enforcement point for the per-user daily AI
+        quota. Before an AI-bound method (anything in :data:`AI_CALLABLES`,
+        i.e. every hosted-model feature but not Twilio) is dispatched,
+        :meth:`~src.ai_usage.UsageMeter.allow` is consulted for the requesting
+        user. When the allowance is exhausted the network call is never made;
+        the caller instead receives a refusal shaped like its normal result
+        (see :func:`_denial_result`). Phone escalation is never gated.
+
+        The quota is charged to ``user_id`` when given, else to an argument
+        that already names one (``owner_user_id``, ``user_id`` or a positive
+        ``chat_id``). A call that names no user cannot be attributed and is not
+        blocked. Usage is recorded by the feature itself, never here, so an
+        allowed call is not double-counted.
 
         The lock is acquired in a worker thread as well, so awaiting another
         coroutine never blocks the event loop while this call is in flight.
@@ -139,14 +249,30 @@ class BotServices:
         Args:
             fn: Synchronous callable, typically a feature-module method.
             *args: Positional arguments forwarded to ``fn``.
+            user_id: Optional Telegram user the AI quota is charged to.
+                Callers that know the requester should pass it explicitly.
             **kwargs: Keyword arguments forwarded to ``fn``.
 
         Returns:
-            Whatever ``fn`` returns, propagated unchanged.
+            Whatever ``fn`` returns, propagated unchanged -- or, when the daily
+            AI quota is exhausted, a short refusal in that same shape.
         """
 
         if _is_network(fn):
-            return await self.call_net(fn, *args, **kwargs)
+            if not _is_ai(fn):
+                return await self.call_net(fn, *args, **kwargs)
+            subject = _charged_user_id(user_id, kwargs) if self.usage else None
+            if subject is not None:
+                allowed, _reason = self.usage.allow(subject)
+                if not allowed:
+                    logger.info(
+                        "AI quota exhausted for user %s; refusing %s",
+                        subject,
+                        getattr(fn, "__qualname__", repr(fn)),
+                    )
+                    return _denial_result(fn, self.usage.limit_reply(), args, kwargs)
+            with quota_subject(subject):
+                return await self.call_net(fn, *args, **kwargs)
 
         await asyncio.to_thread(self.lock.acquire)
         try:

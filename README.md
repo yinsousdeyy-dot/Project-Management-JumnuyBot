@@ -138,6 +138,12 @@ The bot must be added to a group and approved by a group admin before it
 reads or answers anything. In groups, plain questions are only answered when
 the bot is `@mention`ed or addressed with `/ask`.
 
+Typing `@jumnuybot` in a group shows a shortcut menu (Search, Ask, Today, Deadlines,
+Summary); keep typing after the mention for a live search preview. A typed
+`@jumnuybot ask <question>` (or `search`, `today`, `deadlines`, `summary`, `mytasks`)
+runs that command instead of a plain search, in English or Khmer. The picker only
+quotes chats you can read, and it can be disabled with `INLINE_SHORTCUTS=0`.
+
 ## Personal assistant (private chat)
 
 In a private chat the bot shows a persistent reply keyboard above the input
@@ -185,6 +191,20 @@ Detection is live in groups. A freshly stored message in an authorized group is 
 any candidate deadline is posted with `✅ Confirm`, `✏️ Edit` and `❌ Dismiss`. Prompts are
 limited to messages Telegram delivered in the last 10 minutes, so a backfill is recorded
 silently instead of flooding the group.
+
+### Secretary mode
+
+One private sentence is routed deterministically (`src/secretary.py`): `meeting with Dara
+tomorrow 3pm` and `remind me to call Sok friday` create a candidate task card, `remind me to
+reply to @dara about the lab report by friday` creates a follow-up, `every monday 8am send me
+this week's deadlines` creates an automation, and `what's on this week` lists your tasks. Bare
+`reply`, `done`, `dismiss` and `snooze 2h` act on the newest open item; anything else still
+reaches the assistant unchanged. A capture is never confirmed for you: it stores a
+`candidate` and waits for the `✅ Confirm` button.
+
+`/sec on|off|status` (alias `/secretary`) toggles the router per user, and `/sec en|km|auto`
+sets the reply language. `SECRETARY_MODE=0` turns the router off deployment-wide and
+`SECRETARY_LANGUAGE` (`auto`, `en` or `km`) picks the default when a user has no preference.
 
 ## Conversation digests
 

@@ -48,6 +48,9 @@ class Settings:
     ai_daily_quota_per_user: int = 60
     retention_days: int = 180
     payment_webhook_secret: str = ""
+    secretary_mode: bool = True
+    secretary_language: str = "auto"
+    inline_shortcuts: bool = True
 
 
 def _load_dotenv_if_available() -> None:
@@ -104,6 +107,13 @@ def _env_bool(env: dict[str, str], key: str, default: bool) -> bool:
     if text in {"0", "false", "no", "off"}:
         return False
     return default
+
+
+def _secretary_language(env: dict[str, str]) -> str:
+    """Read ``SECRETARY_LANGUAGE``, accepting only ``auto``, ``en`` or ``km``."""
+
+    value = _env_text(env, "SECRETARY_LANGUAGE", "auto").strip().lower()
+    return value if value in {"auto", "en", "km"} else "auto"
 
 
 def _parse_admin_user_ids(value: str) -> tuple[int, ...]:
@@ -165,6 +175,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         ai_daily_quota_per_user=_env_int(source, "AI_DAILY_QUOTA_PER_USER", 60),
         retention_days=_env_int(source, "RETENTION_DAYS", 180),
         payment_webhook_secret=_env_text(source, "PAYMENT_WEBHOOK_SECRET", ""),
+        secretary_mode=_env_bool(source, "SECRETARY_MODE", True),
+        secretary_language=_secretary_language(source),
+        inline_shortcuts=_env_bool(source, "INLINE_SHORTCUTS", True),
     )
 
 
@@ -444,21 +457,34 @@ class Database:
         self,
         user_id: int,
         username: str = "",
-        timezone: str = "UTC",
-        alert_lead_minutes: int = 60,
+        timezone: str | None = None,
+        alert_lead_minutes: int | None = None,
     ) -> None:
-        """Insert or update a user profile."""
+        """Insert or update a user profile.
+
+        Re-registration paths (``/start``) pass only ``user_id`` and
+        ``username``; ``None`` preferences therefore mean "keep what is
+        stored" on conflict, while an explicit value still overwrites.
+        """
 
         self.execute(
             """
             INSERT INTO users (user_id, username, timezone, alert_lead_minutes, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, COALESCE(?, 'UTC'), COALESCE(?, 60), ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
-                timezone = excluded.timezone,
-                alert_lead_minutes = excluded.alert_lead_minutes
+                timezone = COALESCE(?, users.timezone),
+                alert_lead_minutes = COALESCE(?, users.alert_lead_minutes)
             """,
-            (user_id, username, timezone, alert_lead_minutes, _utc_now()),
+            (
+                user_id,
+                username,
+                timezone,
+                alert_lead_minutes,
+                _utc_now(),
+                timezone,
+                alert_lead_minutes,
+            ),
         )
 
     def get_user(self, user_id: int) -> dict[str, Any] | None:
@@ -954,8 +980,9 @@ class Database:
         """List assignments as tasks, most urgent first.
 
         Ordering is ``urgent`` descending, then tasks with a due date before
-        those without, then the earliest due date, then id. Completed tasks are
-        hidden unless ``include_done`` is set.
+        those without, then the earliest due date, then id. Closed tasks --
+        ``done`` and ``dismissed`` -- are hidden unless an explicit ``status``
+        filter names them; ``include_done`` un-hides the ``done`` ones only.
 
         Args:
             user_id: Optional owner filter.
@@ -974,8 +1001,13 @@ class Database:
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
-        elif not include_done:
-            clauses.append("status <> 'done'")
+        else:
+            # ``dismissed`` is a closed state like ``done`` (see
+            # ``CLOSED_STATUSES``); listing it would resurface work the user
+            # explicitly threw away. An explicit ``status=`` filter still wins.
+            clauses.append("status <> 'dismissed'")
+            if not include_done:
+                clauses.append("status <> 'done'")
         sql = "SELECT * FROM assignments"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)

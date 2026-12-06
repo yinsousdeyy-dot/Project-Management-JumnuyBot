@@ -966,8 +966,18 @@ class FollowUpManager:
                 points.append(moment)
         return points or [due_at]
 
-    def tick(self, now: datetime | None = None) -> list[dict[str, Any]]:
+    def tick(
+        self, now: datetime | None = None, mark: bool = True
+    ) -> list[dict[str, Any]]:
         """Advance every follow-up and return the nudges that are due.
+
+        Args:
+            now: Optional reference instant, mainly for tests.
+            mark: When ``True`` (the default) every returned nudge is recorded
+                immediately, so a repeated tick never repeats it. When
+                ``False`` nothing is recorded and the caller must later report
+                accepted sends through :meth:`mark_nudged`; that keeps a failed
+                Telegram send retryable instead of burning the nudge.
 
         Returns:
             One mapping per nudge to deliver: ``{"chat_id": owner_user_id,
@@ -987,7 +997,7 @@ class FollowUpManager:
         payloads: list[dict[str, Any]] = []
         for raw in rows:
             try:
-                payload = self._tick_row(dict(raw), reference)
+                payload = self._tick_row(dict(raw), reference, mark)
             except Exception:  # noqa: BLE001 - one bad row must not stop the tick
                 logger.exception("Follow-up %s could not be ticked", raw.get("id"))
                 continue
@@ -995,8 +1005,41 @@ class FollowUpManager:
                 payloads.append(payload)
         return payloads
 
+    def mark_nudged(
+        self, follow_up_id: int, owner: int, now: datetime | None = None
+    ) -> bool:
+        """Record one delivered nudge and return whether a row was advanced.
+
+        Used together with ``tick(mark=False)`` so only a nudge Telegram
+        really accepted is consumed. The counter is owner-scoped, never passes
+        :data:`MAX_NUDGES`, and never revives a follow-up that is no longer
+        active.
+
+        Args:
+            follow_up_id: Identifier of the follow-up that was nudged.
+            owner: Owner the row must belong to.
+            now: Optional delivery instant, mainly for tests.
+
+        Returns:
+            ``True`` when the counter moved, ``False`` for a foreign, closed
+            or already-capped row.
+        """
+
+        row_id = _int(follow_up_id)
+        owner_user_id = _int(owner)
+        if row_id is None or owner_user_id is None:
+            return False
+        stamp = _iso(_utc(now))
+        cursor = self.db.execute(
+            "UPDATE follow_ups SET nudges = nudges + 1, last_nudged_at = ?, "
+            "updated_at = ? WHERE id = ? AND owner_user_id = ? "
+            "AND state IN (?, ?) AND nudges < ?",
+            (stamp, stamp, row_id, owner_user_id, *ACTIVE_STATES, MAX_NUDGES),
+        )
+        return cursor.rowcount > 0
+
     def _tick_row(
-        self, row: dict[str, Any], now: datetime
+        self, row: dict[str, Any], now: datetime, mark: bool = True
     ) -> dict[str, Any] | None:
         """Expire, resume or nudge one follow-up, returning a payload if due."""
 
@@ -1038,11 +1081,12 @@ class FollowUpManager:
         if now < scheduled_for:
             return None
 
-        self.db.execute(
-            "UPDATE follow_ups SET nudges = ?, last_nudged_at = ?, updated_at = ? "
-            "WHERE id = ? AND owner_user_id = ?",
-            (sent + 1, _iso(now), _iso(now), follow_up_id, owner),
-        )
+        if mark:
+            self.db.execute(
+                "UPDATE follow_ups SET nudges = ?, last_nudged_at = ?, updated_at = ? "
+                "WHERE id = ? AND owner_user_id = ?",
+                (sent + 1, _iso(now), _iso(now), follow_up_id, owner),
+            )
         enriched = self.get_follow_up(owner, follow_up_id) or row
         text, _ = self.card(enriched)
         return {"chat_id": owner, "text": text, "follow_up_id": follow_up_id}

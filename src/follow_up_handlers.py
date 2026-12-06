@@ -34,6 +34,7 @@ from src.follow_ups import (
     FollowUpManager,
     is_forwarded,
 )
+from src.health import record_tick
 
 __all__ = [
     "FOLLOWUP_PATTERN",
@@ -183,33 +184,18 @@ async def _send_card(context: Any, chat_id: int, row: dict[str, Any]) -> None:
 
 
 async def on_followup_text(update: Any, context: Any) -> None:
-    """Capture a follow-up from a private-chat sentence or a forwarded message.
+    """Route a private-chat sentence through the secretary intent handler.
 
-    Registered in handler group ``-1`` so it sees private text first. Telegram
-    only runs the first matching handler per group, so a message without a
-    follow-up trigger is explicitly delegated to
-    :func:`src.bot_handlers.on_private_message`; that keeps the assistant route
-    byte-for-byte unchanged for every other private message.
+    Registered in handler group ``0`` immediately before
+    :func:`src.bot_handlers.on_private_message` so it sees private text first.
+    Telegram only runs the first matching handler per group, so the secretary
+    either acts on the message (task, follow-up, automation, list or a bare
+    action) or hands it back to the assistant unchanged.
     """
 
-    message = _message_of(update)
-    text = _text_of(message)
-    if not _matches_trigger(text):
-        from src import bot_handlers  # local import: avoids an import cycle
+    from src import bot_handlers  # local import: avoids an import cycle
 
-        await bot_handlers.on_private_message(update, context)
-        return
-
-    chat_id = _chat_id_of(update)
-    user_id = _user_id_of(update)
-    if chat_id is None or user_id is None:
-        return
-
-    row = await _create(context, user_id, message, text)
-    if not row:
-        await context.bot.send_message(chat_id=chat_id, text=_MISSING_DETAIL)
-        return
-    await _send_card(context, chat_id, row)
+    await bot_handlers.on_secretary_text(update, context)
 
 
 async def on_followup_action(update: Any, context: Any) -> None:
@@ -286,11 +272,14 @@ async def followup_tick(context: Any) -> None:
     if manager is None:
         return
     try:
-        payloads = await _call(context, manager.tick, None)
+        # Nothing is recorded yet: like the reminder path, a nudge is only
+        # consumed once Telegram accepted the card, so a failed send stays due.
+        payloads = await _call(context, manager.tick, None, False)
     except Exception:  # noqa: BLE001 - the loop must survive a bad tick
         logger.exception("Follow-up tick failed")
         return
 
+    delivered: list[tuple[int, int]] = []
     for payload in payloads or []:
         chat_id = payload.get("chat_id")
         text = str(payload.get("text") or "")
@@ -300,6 +289,18 @@ async def followup_tick(context: Any) -> None:
             await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
         except Exception:  # pragma: no cover - the user may block the bot
             logger.debug("Could not deliver a follow-up nudge to chat %s", chat_id)
+            continue
+        try:
+            delivered.append((int(payload["follow_up_id"]), int(chat_id)))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    for follow_up_id, owner in delivered:
+        try:
+            await _call(context, manager.mark_nudged, follow_up_id, owner)
+        except Exception:  # noqa: BLE001 - a retry next tick is acceptable
+            logger.exception("Could not record nudge #%s", follow_up_id)
+    record_tick()
 
 
 async def note_group_activity(update: Any, context: Any) -> None:

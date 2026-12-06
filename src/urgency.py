@@ -18,7 +18,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from src.config import Settings
 from src.deadline_parser import ParsedDeadline
@@ -27,6 +27,17 @@ if TYPE_CHECKING:
     from src.ai_usage import UsageMeter
 
 __all__ = ["UrgencyAnalyzer", "UrgencyVerdict", "PRIORITIES"]
+
+#: ``analyze`` parameter names in declaration order, so a quota refusal can
+#: re-bind the original arguments without importing ``inspect``.
+_ANALYZE_PARAMETERS: tuple[str, ...] = (
+    "title",
+    "text",
+    "deadline",
+    "now",
+    "urgent_flag",
+    "important_flag",
+)
 
 #: Priorities ordered from most to least pressing.
 PRIORITIES: tuple[str, ...] = ("critical", "high", "normal", "low")
@@ -228,6 +239,38 @@ class UrgencyAnalyzer:
 
     # -- public API --------------------------------------------------------
 
+    def quota_denied(
+        self, reply: str, *args: object, **kwargs: object
+    ) -> "UrgencyVerdict":
+        """Return the heuristic verdict for a call the AI quota refused.
+
+        :meth:`~src.bot_services.BotServices.call` invokes this instead of the
+        model once a user has exhausted the daily allowance, so classification
+        stays exact: the deterministic heuristic still runs with
+        ``used_ai=False`` and no further model request is made. The refusal
+        ``reply`` is not used -- a verdict is a data object and the assistant
+        renders its own message from it.
+
+        Args:
+            reply: The refusal text, accepted for the shared hook signature.
+            *args: The original positional arguments of ``analyze``.
+            **kwargs: The original keyword arguments of ``analyze``.
+        """
+
+        bound: dict[str, object] = dict(zip(_ANALYZE_PARAMETERS, args, strict=False))
+        for key, value in kwargs.items():
+            if key in _ANALYZE_PARAMETERS:
+                bound[key] = value
+        return self._classify(
+            str(bound.get("title") or ""),
+            str(bound.get("text") or ""),
+            cast("ParsedDeadline | datetime | str | None", bound.get("deadline")),
+            cast("datetime | None", bound.get("now")),
+            bool(bound.get("urgent_flag")),
+            bool(bound.get("important_flag")),
+            ask_ai=False,
+        )
+
     def analyze(
         self,
         title: str,
@@ -253,6 +296,34 @@ class UrgencyAnalyzer:
             back to the heuristic with ``used_ai=False``.
         """
 
+        return self._classify(
+            title,
+            text,
+            deadline,
+            now,
+            urgent_flag,
+            important_flag,
+            ask_ai=True,
+        )
+
+    def _classify(
+        self,
+        title: str,
+        text: str = "",
+        deadline: ParsedDeadline | datetime | str | None = None,
+        now: datetime | None = None,
+        urgent_flag: bool = False,
+        important_flag: bool = False,
+        *,
+        ask_ai: bool,
+    ) -> UrgencyVerdict:
+        """Score a task, consulting the model only when ``ask_ai`` is true.
+
+        ``ask_ai=False`` is the quota-refusal path: the deterministic heuristic
+        still classifies the task, but no hosted-model request is made and the
+        verdict reports ``used_ai=False``.
+        """
+
         reference = _as_utc(now if now is not None else self.now)
         due = _deadline_moment(deadline)
         score, reason = self._heuristic(
@@ -260,19 +331,21 @@ class UrgencyAnalyzer:
         )
         priority = _priority_from_score(score)
 
-        ai_priority, ai_urgent, ai_reason = self._ask_ai(
-            title, text, due, urgent_flag, important_flag
-        )
-        used_ai = ai_priority is not None
-        if ai_priority is not None:
-            escalated = _worst(priority, ai_priority)
-            if ai_urgent:
-                escalated = _worst(escalated, "high")
-            if escalated != priority:
-                # Only an escalation is adopted, so the reason always matches.
-                reason = ai_reason or reason
-                priority = escalated
-                score = max(score, self._score_for_priority(priority))
+        used_ai = False
+        if ask_ai:
+            ai_priority, ai_urgent, ai_reason = self._ask_ai(
+                title, text, due, urgent_flag, important_flag
+            )
+            used_ai = ai_priority is not None
+            if ai_priority is not None:
+                escalated = _worst(priority, ai_priority)
+                if ai_urgent:
+                    escalated = _worst(escalated, "high")
+                if escalated != priority:
+                    # Only an escalation is adopted, so the reason matches.
+                    reason = ai_reason or reason
+                    priority = escalated
+                    score = max(score, self._score_for_priority(priority))
 
         # An explicit urgent flag can never be talked down below "high".
         if urgent_flag:
