@@ -681,3 +681,103 @@ def test_group_answer_meters_the_requester_with_the_group_id() -> None:
     assert len(events) == 1
     assert events[0]["kind"] == "free_chat"
     assert events[0]["group_id"] == CHAT_ID
+
+
+# ---------------------------------------------------------------------------
+# 7. A capability question is answered from constants, not from the archive
+# ---------------------------------------------------------------------------
+
+
+def test_group_capability_question_is_answered_without_the_model() -> None:
+    """A capability question is answered from constants, never the model."""
+
+    services = build()
+    try:
+        authorize(services, CHAT_ID)
+        client = FakeClient("should never be used")
+        services.chat = ChatAssistant(services.db, services.settings, client)
+
+        text = ask(services, f"@{BOT_USERNAME} what can you do")
+    finally:
+        services.db.close()
+
+    assert client.messages == []
+    assert "document" in text
+    assert "image" in text
+    assert "https://t.me/" not in text
+
+
+def test_group_capability_question_tolerates_a_leading_aside() -> None:
+    """The live phrasing "Out of find file what can you do" is recognised."""
+
+    services = build()
+    try:
+        authorize(services, CHAT_ID)
+        client = FakeClient("should never be used")
+        services.chat = ChatAssistant(services.db, services.settings, client)
+
+        text = ask(services, f"@{BOT_USERNAME} Out of find file what can you do")
+    finally:
+        services.db.close()
+
+    assert client.messages == []
+    assert "document" in text
+
+
+def test_group_capability_question_in_khmer_gets_khmer_reply() -> None:
+    """A Khmer capability question gets the Khmer group reply."""
+
+    services = build()
+    try:
+        authorize(services, CHAT_ID)
+        services.chat = ChatAssistant(
+            services.db, services.settings, FakeClient("unused")
+        )
+
+        text = ask(services, f"@{BOT_USERNAME} តើអ្នកអាចអានឯកសារបានទេ?")
+    finally:
+        services.db.close()
+
+    assert "ឯកសារ" in text
+    assert "រូបភាព" in text
+    assert "documents" not in text
+
+
+def test_group_ordinary_question_still_reaches_the_model() -> None:
+    """A real question about the group is not mistaken for a capability one."""
+
+    services = build()
+    try:
+        authorize(services, CHAT_ID)
+        store(services, CHAT_ID, 1, GROUP_SECRET)
+        client = FakeClient("The lab report is due Friday at noon.")
+        services.chat = ChatAssistant(services.db, services.settings, client)
+
+        text = ask(services, f"@{BOT_USERNAME} when is the lab report due?")
+    finally:
+        services.db.close()
+
+    assert len(client.messages) == 1
+    assert "due Friday at noon" in text
+
+
+def test_capability_helper_rejects_ordinary_questions() -> None:
+    """Positive and negative cases for the aside-tolerant helper."""
+
+    check = bot_handlers._is_capability_question
+    for text in (
+        "can you read file and img",
+        "what can you do",
+        "Out of find file what can you do",
+        "can u read photos",
+        "តើអ្នកអាចអានឯកសារបានទេ?",
+    ):
+        assert check(text), text
+    for text in (
+        "where is the lab report?",
+        "what is the deadline for the lab report",
+        "can you remind me to submit the report tomorrow 5pm",
+        "show me my schedule",
+        "hi",
+    ):
+        assert not check(text), text

@@ -2138,6 +2138,19 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _run_mention_shortcut(shortcut, update, context)
         return
 
+    if _is_capability_question(query):
+        # A capability question is about the bot, not this group's history.
+        await _reply(
+            context,
+            chat_id,
+            _secretary_t(
+                _thinking_lang(services, update),
+                CAPABILITY_REPLY_GROUP_EN,
+                CAPABILITY_REPLY_GROUP_KM,
+            ),
+        )
+        return
+
     period = _digest_period(query)
     digest = getattr(services, "digest", None)
     if period is not None and digest is not None:
@@ -2400,6 +2413,124 @@ PHOTO_UNSUPPORTED_KM = (
 
 #: Asked instead of an empty question when only a caption/document arrived.
 DOCUMENT_QUESTION = "Summarize the attached document."
+
+#: Truthful answer to "can you read files / images?": documents are read
+#: (their text is extracted and used as context), images are not.
+CAPABILITY_REPLY_EN = (
+    "Yes to documents, no to images. Send a file as a document (PDF, Word, "
+    "text, and similar) and I'll read its text and answer from it. I can't "
+    "read photos or images yet, so send the text or a document instead. I "
+    "also answer from your saved messages and tasks — try /search or /ask."
+)
+CAPABILITY_REPLY_KM = (
+    "អាចអានឯកសារបាន ប៉ុន្តែមិនអាចអានរូបភាពបាននៅឡើយទេ។ សូមផ្ញើឯកសារជា "
+    "document (PDF, Word, អត្ថបទ និងផ្សេងៗ) ខ្ញុំនឹងអានអត្ថបទរបស់វា និងឆ្លើយ"
+    "តាមនោះ។ រូបថត ឬរូបភាពខ្ញុំមិនអាចអានបានទេ សូមផ្ញើអត្ថបទ ឬឯកសារជំនួសវិញ"
+    "។ ខ្ញុំក៏ឆ្លើយពីសារធាតុស្ថិតិ និងកិច្ចការរបស់អ្នកផងដែរ — សាកល្បង /search ឬ /ask។"
+)
+
+#: Group-scoped capability answer: a group has no private archive or tasks, so
+#: it promises only what the group path really does.
+CAPABILITY_REPLY_GROUP_EN = (
+    "Yes to documents, no to images. A file sent to this group as a document "
+    "(PDF, Word, text, and similar) is read — I extract its text and answer "
+    "from it. I can't read photos or images yet. I can also search and cite "
+    "this group's messages — try /search, /ask, or @me with a question."
+)
+CAPABILITY_REPLY_GROUP_KM = (
+    "អាចអានឯកសារបាន ប៉ុន្តែមិនអាចអានរូបភាពបាននៅឡើយទេ។ ឯកសារដែលផ្ញើមកក្នុងក្រុមនេះជា "
+    "document (PDF, Word, អត្ថបទ និងផ្សេងៗ) ខ្ញុំនឹងអានអត្ថបទរបស់វា និងឆ្លើយតាមនោះ។ "
+    "រូបថត ឬរូបភាពខ្ញុំមិនអាចអានបានទេ។ ខ្ញុំក៏អាចស្វែងរក និងដកស្រង់សារក្នុងក្រុមនេះបានដែរ "
+    "— សាកល្បង /search ឬ /ask។"
+)
+
+#: Capability question detection. ``_CAPABILITY_QUESTION_RE`` is applied with
+#: ``fullmatch`` to the normalised text (:func:`_capability_key`), so a long
+#: task description that merely contains "can you" is left to normal routing.
+#: Verbs and things a capability question is made of.
+_CAP_VERB = r"(?:read|open|see|view|understand|process|handle|extract|parse)"
+_CAP_THING = (
+    r"(?:files?|file|docs?|documents?|pdfs?|images?|imgs?|pics?|pictures?|"
+    r"photos?|text|audio|voice(?:\s+notes?)?|videos?|spreadsheets?|"
+    r"excels?|sheets?|powerpoints?|slides?|links?|urls?)"
+)
+_CAP_DET = r"(?:a|an|the|any|some|my|this|that|these|those)"
+_CAP_OBJECT = (
+    rf"(?:{_CAP_DET}\s+)*{_CAP_THING}"
+    rf"(?:\s*(?:,|and|or|&|/)\s*(?:{_CAP_DET}\s+)*{_CAP_THING})*"
+)
+#: Optional politeness tail, e.g. "for me" in "what can you do for me".
+_CAP_TAIL = (
+    r"(?:\s+(?:for\s+me|for\s+you|please|now|here|exactly|best|at\s+all|too|"
+    r"then|right\s+now))?"
+)
+_CAP_ASK = (
+    r"(?:can|could|do|would)\s+(?:you|u)"
+    r"(?:\s+(?:also|actually|please|even|really|possibly|still))?"
+)
+_CAP_GENERAL = r"(?:what\s+)?(?:can|could|do)\s+(?:you|u)\s+do" + _CAP_TAIL
+_CAP_ABLE = (
+    rf"(?:what\s+)?are\s+you\s+able\s+to\s+(?:do|{_CAP_VERB}(?:\s+{_CAP_OBJECT})?)"
+    + _CAP_TAIL
+)
+
+#: Khmer capability question: ``តើអ្នកអាចអានឯកសារបានទេ?`` and its variants.
+#: Khmer is written without spaces between words, so every boundary is ``\s*``.
+_KH_CAPABILITY = (
+    r"(?:តើ\s*)?(?:អ្នក\s*)?អាច\s*(?:អាន|មើល|បើក|យល់)\s*"
+    r"(?:ឯកសារ|រូបភាព|រូបថត|ហ្វាយ|អត្ថបទ|រូប)"
+    r"(?:\s*(?:បាន)?\s*(?:ទេ))?"
+    r"|(?:តើ\s*)?អ្នក\s*អាច\s*ធ្វើអ្វី(?:\s*បាន)?"
+)
+
+#: Matches a message asking the bot about its own abilities.
+_CAPABILITY_QUESTION_RE = re.compile(
+    rf"(?:{_CAP_ASK}\s+{_CAP_VERB}\s+{_CAP_OBJECT}{_CAP_TAIL}"
+    rf"|what\s+(?:can|could|do)\s+(?:you|u)\s+{_CAP_VERB}(?:\s+{_CAP_OBJECT})?{_CAP_TAIL}"
+    rf"|{_CAP_GENERAL}"
+    rf"|{_CAP_ABLE}"
+    rf"|{_KH_CAPABILITY})",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+#: Trailing punctuation stripped before a capability match.
+_CAPABILITY_TRAILING_RE = re.compile(r"[\s?!.,;:…]+$")
+
+
+def _capability_key(text: str) -> str:
+    """Normalise a private message for :data:`_CAPABILITY_QUESTION_RE`."""
+
+    return _CAPABILITY_TRAILING_RE.sub("", " ".join((text or "").lower().split()))
+
+
+#: Most leading words tolerated before a capability phrase, e.g.
+#: "out of find file what can you do". Bounded so ordinary questions, which
+#: do not end in the capability grammar, are never captured by accident.
+_CAPABILITY_ASIDE_WORDS = 6
+
+
+def _is_capability_question(text: str) -> bool:
+    """Return whether ``text`` asks the bot about its own abilities.
+
+    A member often leads with a short aside before the real question —
+    "Out of find file what can you do" — so the strict
+    :data:`_CAPABILITY_QUESTION_RE` is retried against progressively shorter
+    suffixes of the message. Every suffix must still *fullmatch* the capability
+    grammar, so "what is the deadline for the lab report" stays a normal
+    question.
+    """
+
+    key = _capability_key(text)
+    if not key:
+        return False
+    if _CAPABILITY_QUESTION_RE.fullmatch(key):
+        return True
+    words = key.split()
+    limit = min(_CAPABILITY_ASIDE_WORDS, len(words) - 1)
+    for start in range(1, limit + 1):
+        if _CAPABILITY_QUESTION_RE.fullmatch(" ".join(words[start:])):
+            return True
+    return False
 
 
 def _free_chat_lang(services: "BotServices", user_id: int, text: str) -> str:
@@ -2900,6 +3031,19 @@ async def on_private_message(
             context, services, user_id, chat_id, text, message
         ):
             return
+
+    if _is_capability_question(text):
+        # "Can you read a PDF?" is about the bot itself, not about the archive.
+        await _send_assistant_reply(
+            context,
+            chat_id,
+            _secretary_t(
+                _free_chat_lang(services, user_id, text),
+                CAPABILITY_REPLY_EN,
+                CAPABILITY_REPLY_KM,
+            ),
+        )
+        return
 
     lowered = text.lower()
     if text.endswith("?") or lowered.split()[0] in {

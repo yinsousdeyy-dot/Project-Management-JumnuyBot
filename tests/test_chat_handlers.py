@@ -279,3 +279,110 @@ def test_quota_refusal_text_is_surfaced() -> None:
     drive(Update(update_id=9, message=make_message("Hi")), context)
 
     assert "AI limit" in sent_text(context)
+
+
+def _spy_routed(monkeypatch: Any) -> list[str]:
+    """Record every assistant action routed by ``_run_assistant``."""
+
+    routed: list[str] = []
+
+    async def spy(
+        _context: Any, _user_id: int, _chat_id: int, action: str, _text: str
+    ) -> None:
+        routed.append(action)
+
+    monkeypatch.setattr(bot_handlers, "_run_assistant", spy)
+    return routed
+
+
+def test_capability_question_is_answered_without_search_or_ai(
+    monkeypatch: Any,
+) -> None:
+    """"can you read file and img?" is about the bot, so no search or model."""
+
+    chat = FakeChat()
+    services = make_services(chat=chat)
+    context = make_context(services)
+    routed = _spy_routed(monkeypatch)
+
+    drive(
+        Update(update_id=31, message=make_message("can you read file and img?")),
+        context,
+    )
+
+    assert routed == []
+    assert chat.calls == []
+    assert "document" in sent_text(context)
+    assert "image" in sent_text(context)
+
+
+def test_capability_question_in_khmer_gets_khmer_reply(monkeypatch: Any) -> None:
+    """A Khmer capability question gets the Khmer reply, not the English one."""
+
+    chat = FakeChat()
+    services = make_services(chat=chat)
+    context = make_context(services)
+    routed = _spy_routed(monkeypatch)
+
+    drive(
+        Update(update_id=32, message=make_message("តើអ្នកអាចអានឯកសារបានទេ?")),
+        context,
+    )
+
+    assert routed == []
+    assert chat.calls == []
+    assert "ឯកសារ" in sent_text(context)
+    assert "រូបភាព" in sent_text(context)
+    assert "documents" not in sent_text(context)
+
+
+def test_capability_regex_matches_only_bot_ability_questions() -> None:
+    """Positive and negative cases for the capability matcher."""
+
+    match = bot_handlers._CAPABILITY_QUESTION_RE.fullmatch
+    key = bot_handlers._capability_key
+    for text in (
+        "can you read file and img",
+        "Can you read files?",
+        "can u read photos",
+        "could you please open a pdf",
+        "do you read documents",
+        "what can you do",
+        "what can you read",
+        "are you able to see pictures",
+        "can you read a PDF?",
+        "តើអ្នកអាចអានឯកសារបានទេ?",
+    ):
+        assert match(key(text)), text
+    for text in (
+        "where is the lab report?",
+        "tell me about photosynthesis",
+        "show me my schedule",
+        "what is the deadline for the lab report",
+        "can you remind me to submit the report tomorrow 5pm",
+        "when is the exam",
+        "hi",
+    ):
+        assert not match(key(text)), text
+
+
+def test_task_request_with_can_you_is_not_a_capability_question(
+    monkeypatch: Any,
+) -> None:
+    """A "can you remind me …" task request is not answered by the capability text."""
+
+    chat = FakeChat()
+    services = make_services(chat=chat)
+    context = make_context(services)
+    _spy_routed(monkeypatch)
+
+    drive(
+        Update(
+            update_id=33,
+            message=make_message("can you remind me to submit the report tomorrow 5pm"),
+        ),
+        context,
+    )
+
+    assert bot_handlers.CAPABILITY_REPLY_EN not in sent_text(context)
+    assert bot_handlers.CAPABILITY_REPLY_KM not in sent_text(context)
