@@ -144,9 +144,19 @@ def sent_text(context: SimpleNamespace) -> str:
 
 
 def register_recipient(services: Any, *, username: str = "sassdah", user_id: int = RECIPIENT) -> None:
-    """Store a recipient who has pressed /start."""
+    """Store a recipient who has pressed /start.
+
+    ``users.created_at`` comes from the real clock, and ``urgent.last_seen``
+    counts it as an activity signal, so a registration made "now" would read as
+    online however far the injected ``NOW`` is from real time. Backdating it
+    keeps presence in these tests a function of the messages they seed.
+    """
 
     services.db.upsert_user(user_id, username)
+    services.db.execute(
+        "UPDATE users SET created_at = ? WHERE user_id = ?",
+        ((NOW - timedelta(days=1)).isoformat(), int(user_id)),
+    )
 
 
 def verify_recipient_number(services: Any, phone: str = "+85512345678") -> None:

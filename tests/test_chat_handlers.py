@@ -142,7 +142,8 @@ def test_greeting_reaches_the_chat_assistant() -> None:
 
     assert [call["question"] for call in chat.calls] == ["Hi"]
     assert chat.calls[0]["user_id"] == USER
-    assert sent_text(context) == "Hello! You have 2 tasks due today."
+    # The first private message opens Task1, so the reply carries its prefix.
+    assert sent_text(context) == "[Task1] Hello! You have 2 tasks due today."
     assert bot_handlers._menu_hint() not in sent_text(context)
 
 

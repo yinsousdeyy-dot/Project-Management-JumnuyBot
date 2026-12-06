@@ -29,7 +29,7 @@ from src.message_search import MessageSearch
 from src.models import Message
 from src.source_references import format_message_date
 
-__all__ = ["ChatAssistant", "SYSTEM_PROMPT"]
+__all__ = ["ChatAssistant", "GROUP_SYSTEM_PROMPT", "SYSTEM_PROMPT"]
 
 #: Grounding rules handed to the model on every free-form chat request.
 SYSTEM_PROMPT = (
@@ -38,6 +38,17 @@ SYSTEM_PROMPT = (
     "tasks). If the answer is not in the context, say so plainly and suggest "
     "/search or /ask. Keep dates exactly as formatted in the context (they "
     "are in the user's timezone). Reply in the user's language — English or "
+    "Khmer — in plain text, under ~1200 characters, no HTML, no markdown tables."
+)
+
+#: Grounding rules for a group answer: one course group, never a private archive.
+GROUP_SYSTEM_PROMPT = (
+    "You are JumnuyBot, answering in a course group chat. Answer ONLY from the "
+    "provided context: messages stored from THIS one course group. You have no "
+    "access to anyone's private chat, private archive or tasks, so never "
+    "assume or mention them. If the answer is not in the context, say so "
+    "plainly and suggest /ask with a shorter question. Quote dates exactly as "
+    "formatted in the context and reply in the group's language — English or "
     "Khmer — in plain text, under ~1200 characters, no HTML, no markdown tables."
 )
 
@@ -128,7 +139,12 @@ class ChatAssistant:
     # -- public API --------------------------------------------------------
 
     def answer(
-        self, user_id: int, question: str, *, attachment_text: str = ""
+        self,
+        user_id: int,
+        question: str,
+        *,
+        attachment_text: str = "",
+        history: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Answer ``question`` from the caller's archive, tasks and search hits.
 
@@ -141,6 +157,10 @@ class ChatAssistant:
             attachment_text: Plain text pre-extracted from a document the
                 handler downloaded. Clamped to
                 :attr:`~src.config.Settings.chat_doc_text_limit`.
+            history: Earlier turns of one task, oldest first, as
+                ``{"role", "content"}`` dicts. They are replayed before the
+                current question without replacing the archive context, and
+                are capped by :func:`_history_turns`.
 
         Returns:
             ``{"ok", "reply", "used_ai", "sources"}`` where ``sources`` lists
@@ -161,7 +181,9 @@ class ChatAssistant:
         if self.client is None:
             return self._fallback(hits, user_tz)
 
-        messages = self._build_messages(user_id, question, attachment_text, hits, user_tz)
+        messages = self._build_messages(
+            user_id, question, attachment_text, hits, user_tz, history
+        )
         try:
             reply = self.client.chat(messages, max_tokens=None)
         except Exception as exc:  # noqa: BLE001 - a chat failure must not break the bot
@@ -183,6 +205,78 @@ class ChatAssistant:
             return self._fallback(hits, user_tz, sources=sources)
 
         self._record_usage(user_id, messages, text)
+        return {"ok": True, "reply": text, "used_ai": True, "sources": sources}
+
+    def answer_group(
+        self, chat_id: int, question: str, *, requester_id: int
+    ) -> dict[str, Any]:
+        """Answer an addressed question from ONE authorized group's messages.
+
+        This is a deliberately separate path from :meth:`answer`: the private
+        method is scoped to ``[user_id]`` by construction, while this one is
+        scoped to ``[chat_id]``. Neither the requester's private archive nor
+        their tasks are ever read here, so a group answer can never leak
+        private or cross-group content.
+
+        Quota metering is charged to ``requester_id`` (the sender who asked),
+        not to the group, so the per-user daily cap stays honest. The handler
+        runs this through ``BotServices.call``, which enforces that cap and
+        bounds the request with ``ai_timeout_seconds``.
+
+        Args:
+            chat_id: Group chat whose stored messages ground the answer.
+            question: The addressed question, already stripped of the mention.
+            requester_id: Telegram user the AI usage is charged to.
+
+        Returns:
+            ``{"ok", "reply", "used_ai", "sources"}`` with ``sources`` as
+            ``{chat_id, message_id, label}`` mappings from this group only.
+        """
+
+        user_tz = self._user_timezone(requester_id)
+        hits = self._group_search_hits(chat_id, question)
+        sources = [
+            {
+                "chat_id": hit.message.chat_id,
+                "message_id": hit.message.message_id,
+                "label": _clip(hit.message.text or "", 80),
+            }
+            for hit in hits
+        ]
+
+        if self.client is None:
+            # Without a gateway key the deterministic group hits are all there
+            # is. No hit means the handler shows its NO_MATCHES text.
+            if not hits:
+                return {"ok": False, "reply": "", "used_ai": False, "sources": []}
+            return self._fallback(hits, user_tz)
+
+        archive = self._group_archive(chat_id)
+        if not archive and not hits:
+            return {"ok": False, "reply": "", "used_ai": False, "sources": []}
+
+        messages = self._build_group_messages(question, archive, hits, user_tz)
+        try:
+            reply = self.client.chat(messages, max_tokens=None)
+        except Exception as exc:  # noqa: BLE001 - a chat failure must not break the bot
+            if _is_timeout(exc):
+                logger.info("Group answer timed out for chat %s", chat_id)
+                return {
+                    "ok": False,
+                    "reply": TIMEOUT_REPLY,
+                    "used_ai": False,
+                    "sources": sources,
+                }
+            logger.warning(
+                "Group answer failed for chat %s (%s)", chat_id, type(exc).__name__
+            )
+            return self._fallback(hits, user_tz, sources=sources)
+
+        text = str(reply or "").strip()
+        if not text:
+            return self._fallback(hits, user_tz, sources=sources)
+
+        self._record_usage(requester_id, messages, text, group_id=chat_id)
         return {"ok": True, "reply": text, "used_ai": True, "sources": sources}
 
     # -- context -----------------------------------------------------------
@@ -214,6 +308,37 @@ class ChatAssistant:
             logger.debug("Could not read the private archive for user %s", user_id)
             return []
         return messages[-limit:]
+
+    def _group_archive(self, chat_id: int) -> list[Message]:
+        """Return the most recent messages of ``chat_id``, oldest first.
+
+        Scoped to exactly one chat id, so another group's messages can never
+        enter the context even when both are authorized.
+        """
+
+        since = (
+            datetime.now(timezone.utc) - timedelta(days=ARCHIVE_WINDOW_DAYS)
+        ).isoformat(timespec="seconds")
+        limit = max(int(getattr(self.settings, "chat_context_messages", 12) or 0), 0)
+        if limit == 0:
+            return []
+        try:
+            messages = list(self.db.list_messages_for_chats([chat_id], since=since))
+        except Exception:  # noqa: BLE001 - context is best effort
+            logger.debug("Could not read the archive for group %s", chat_id)
+            return []
+        return messages[-limit:]
+
+    def _group_search_hits(self, chat_id: int, question: str) -> list[Any]:
+        """Return keyword hits inside ``chat_id`` only, never raising."""
+
+        if not (question or "").strip():
+            return []
+        try:
+            return list(self.search.search(question, chat_id, SEARCH_HITS))
+        except Exception:  # noqa: BLE001 - search is optional context
+            logger.debug("Group search for the free-form chat failed")
+            return []
 
     def _search_hits(self, user_id: int, question: str) -> list[Any]:
         """Return the caller's own keyword hits for ``question``, never raising."""
@@ -251,8 +376,15 @@ class ChatAssistant:
         attachment_text: str,
         hits: list[Any],
         user_tz: str,
+        history: list[dict[str, str]] | None = None,
     ) -> list[dict[str, str]]:
-        """Assemble the OpenAI-format conversation sent to the gateway."""
+        """Assemble the OpenAI-format conversation sent to the gateway.
+
+        The archive, search hits, open tasks and attachment always form the
+        grounding context. ``history`` (one task's earlier turns) is replayed
+        after it and before the current question, so a follow-up keeps its
+        thread without losing the archive.
+        """
 
         sections: list[str] = []
         archive = self._archive(user_id)
@@ -283,6 +415,14 @@ class ChatAssistant:
             sections.append("### Attached document")
             sections.append(document)
 
+        earlier = _history_turns(history)
+        if earlier:
+            sections.append("### Earlier turns in this task")
+            sections.extend(
+                f"- {turn['role']}: {_clip(turn['content'], MAX_MESSAGE_CHARS)}"
+                for turn in earlier
+            )
+
         if not sections:
             sections.append("(no saved messages or tasks yet)")
 
@@ -291,6 +431,51 @@ class ChatAssistant:
             {
                 "role": "user",
                 "content": "Context:\n"
+                + "\n".join(sections)
+                + f"\n\nQuestion: {question.strip()}",
+            },
+        ]
+
+    def _build_group_messages(
+        self,
+        question: str,
+        archive: list[Message],
+        hits: list[Any],
+        user_tz: str,
+    ) -> list[dict[str, str]]:
+        """Assemble the conversation for one group, without private context.
+
+        Same section structure as :meth:`_build_messages`, minus the open
+        tasks and attached document: neither belongs to a group. The system
+        framing names the single course group so the model never presents the
+        context as the asker's private archive.
+        """
+
+        sections: list[str] = []
+        if archive:
+            sections.append("### Recent messages in this group")
+            sections.extend(
+                f"- [{format_message_date(message.date, user_tz)}] "
+                f"{_clip(message.text, MAX_MESSAGE_CHARS)}"
+                for message in archive
+                if str(message.text or "").strip()
+            )
+        if hits:
+            sections.append("### Search results in this group")
+            sections.extend(
+                f"- [{format_message_date(hit.message.date, user_tz)}] "
+                f"{_clip(hit.message.text, MAX_MESSAGE_CHARS)}"
+                for hit in hits
+                if str(hit.message.text or "").strip()
+            )
+        if not sections:
+            sections.append("(no stored messages in this group yet)")
+
+        return [
+            {"role": "system", "content": GROUP_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": "Context from one course group:\n"
                 + "\n".join(sections)
                 + f"\n\nQuestion: {question.strip()}",
             },
@@ -332,9 +517,18 @@ class ChatAssistant:
         }
 
     def _record_usage(
-        self, user_id: int, messages: list[dict[str, str]], reply: str
+        self,
+        user_id: int,
+        messages: list[dict[str, str]],
+        reply: str,
+        *,
+        group_id: int | None = None,
     ) -> None:
-        """Record one usage event so the daily quota reflects this answer."""
+        """Record one usage event so the daily quota reflects this answer.
+
+        ``group_id`` names the group a group answer served; a private answer
+        keeps the historical ``user_id`` attribution.
+        """
 
         if self.usage is None:
             return
@@ -342,7 +536,7 @@ class ChatAssistant:
             prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
             self.usage.record(
                 user_id,
-                user_id,
+                user_id if group_id is None else group_id,
                 "free_chat",
                 tokens_in=prompt_chars // 4,
                 tokens_out=len(reply) // 4,
@@ -350,6 +544,54 @@ class ChatAssistant:
             )
         except Exception:  # noqa: BLE001 - metering must never break a reply
             logger.debug("Could not record free-form chat usage")
+
+
+#: Turns of one task replayed into the prompt, oldest first.
+HISTORY_TURNS = 8
+
+#: Total characters of task history allowed in one prompt.
+HISTORY_CHARS = 3000
+
+
+def _history_turns(
+    history: list[dict[str, str]] | None,
+) -> list[dict[str, str]]:
+    """Return the last few usable turns of one task, oldest first.
+
+    Both caps apply: at most :data:`HISTORY_TURNS` turns and at most
+    :data:`HISTORY_CHARS` characters in total. The newest turns are kept, so a
+    long thread keeps its most recent context rather than its opening.
+
+    Args:
+        history: Earlier ``{"role", "content"}`` turns, oldest first. Anything
+            that is not a user or assistant turn with text is skipped.
+
+    Returns:
+        A new list of plain ``{"role", "content"}`` dicts, never the caller's
+        objects, so the assistant cannot mutate a task's stored history.
+    """
+
+    if not history:
+        return []
+    usable: list[dict[str, str]] = []
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or "").strip().lower()
+        content = str(turn.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        usable.append({"role": role, "content": content})
+    selected: list[dict[str, str]] = []
+    used = 0
+    for turn in reversed(usable[-HISTORY_TURNS:]):
+        cost = len(turn["content"])
+        if selected and used + cost > HISTORY_CHARS:
+            break
+        selected.append(turn)
+        used += cost
+    selected.reverse()
+    return selected
 
 
 def _clip(text: Any, limit: int) -> str:

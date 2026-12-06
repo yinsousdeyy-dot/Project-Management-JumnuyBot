@@ -120,7 +120,10 @@ def build_application(
         .read_timeout(20.0)
         .write_timeout(20.0)
         .post_init(_post_init)
-        .concurrent_updates(False)
+        # Concurrent updates keep one user's slow task from blocking their
+        # next message. Task state and the shared database connection are
+        # guarded by their own per-user locks, so this is safe (debt TD-01).
+        .concurrent_updates(True)
         .build()
     )
     app.bot_data["services"] = resolved_services

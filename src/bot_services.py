@@ -46,6 +46,7 @@ from src.message_ingestion import MessageIngestor
 from src.message_search import MessageSearch, TTLCache
 from src.personal_assistant import PersonalAssistant
 from src.study_assistant import StudyAssistant
+from src.task_manager import TaskManager
 from src.urgency import UrgencyAnalyzer
 
 __all__ = ["NETWORK_CALLABLES", "BotServices", "build_services"]
@@ -193,6 +194,7 @@ class BotServices:
         reminders: Deadline reminder scheduler over the ``reminders`` table.
         assignments: Assignment detection, confirmation and completion.
         study: Lecture, exam-prep and group-project study assistant.
+        tasks: Ephemeral multi-task router for private free-form text.
         usage: AI usage meter recording calls and enforcing the daily quota.
         lock: Serializes blocking work submitted through :meth:`call`.
     """
@@ -214,6 +216,7 @@ class BotServices:
     digest: ConversationDigest | None = None
     usage: UsageMeter | None = None
     chat: ChatAssistant | None = None
+    tasks: TaskManager | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(
@@ -376,6 +379,7 @@ def build_services(
     assignments = AssignmentManager(database, resolved, scheduler=reminders)
     study = StudyAssistant(database, resolved, client=summarizer_client, usage=usage)
     chat = ChatAssistant(database, resolved, search=search, usage=usage)
+    tasks = TaskManager(max_open=resolved.task_max_open)
 
     return BotServices(
         settings=resolved,
@@ -395,4 +399,5 @@ def build_services(
         study=study,
         usage=usage,
         chat=chat,
+        tasks=tasks,
     )

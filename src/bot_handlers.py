@@ -64,6 +64,7 @@ from src.automation_handlers import (
 )
 from src.automations import AutomationEngine
 from src.call_me import handle_callme, handle_stopcalls, handle_verify
+from src.chat_assistant import TIMEOUT_REPLY
 from src.conversation_digest import parse_period
 from src.follow_up_handlers import (
     FOLLOWUP_PATTERN,
@@ -156,6 +157,11 @@ _APPROVE_PARSE_RE = re.compile(r"^approve:(-?\d+)$")
 _TASK_PATTERN = r"^task:(?:confirm|edit|dismiss):-?\d+$"
 #: Parsing variant with capture groups for the action and assignment id.
 _TASK_PARSE_RE = re.compile(r"^task:(confirm|edit|dismiss):(-?\d+)$")
+
+#: Callback pattern emitted by the private multi-task choice keyboard.
+_TASK_ATTACH_PATTERN = r"^task:attach:-?\d+$"
+#: Parsing variant with a capture group for the chosen task id.
+_TASK_ATTACH_PARSE_RE = re.compile(r"^task:attach:(-?\d+)$")
 
 #: Callback pattern emitted by the purge confirmation keyboard.
 _PURGE_PATTERN = r"^purge:(?:me|cancel)$"
@@ -775,6 +781,9 @@ class _Thinking:
         self.reply_markup = reply_markup
         self.parse_mode = parse_mode
         self.placeholder_id: int | None = None
+        #: Id of the message that finally carries the answer. Set once, so a
+        #: caller can remember it (for example to resolve later replies).
+        self.message_id: int | None = None
         self.done = False
         #: Serialises the placeholder send against the final publish, so a
         #: slow answer can never leave a stray placeholder after the text.
@@ -838,6 +847,7 @@ class _Thinking:
             if "message is not modified" in str(error).lower():
                 # The placeholder already shows this text: nothing to send.
                 logger.debug("Placeholder already held the answer in chat %s", self._chat_id)
+                self.message_id = self.message_id or self.placeholder_id
                 return
             logger.warning(
                 "Could not edit the placeholder in chat %s (%s); sending instead",
@@ -856,6 +866,7 @@ class _Thinking:
             return
         # The edit worked, so the placeholder now holds the answer: send only the
         # tail, and never delete the message the reader is looking at.
+        self.message_id = self.message_id or self.placeholder_id
         await self._send_chunks(bot, chunks[1:])
 
     async def _redeliver(self, bot: Any, chunks: list[str]) -> None:
@@ -876,12 +887,14 @@ class _Thinking:
 
         for chunk in chunks:
             try:
-                await bot.send_message(
+                sent = await bot.send_message(
                     chat_id=self._chat_id,
                     text=chunk,
                     reply_markup=self.reply_markup,
                     parse_mode=self.parse_mode,
                 )
+                if self.message_id is None:
+                    self.message_id = _message_id_of(sent)
             except BadRequest as error:
                 if self.parse_mode is None:
                     logger.error(
@@ -1212,6 +1225,79 @@ def _search_body(
         chat_titles=getattr(db, "get_group_title", None),
     )
     return f"{heading}\u201c{escape(query)}\u201d:\n\n{rendered}"
+
+
+#: Source links shown under one group AI answer.
+GROUP_SOURCE_LINKS = 3
+
+
+def _group_answer_body(
+    services: Any, result: Any, query: str, user_id: int | None, lang: str
+) -> str:
+    """Render one group answer: the answer text, then up to three sources.
+
+    The answer text is escaped because it is sent with ``parse_mode="HTML"``
+    and the model replies in plain text. A deterministic reply (no gateway key
+    yet matching hits) keeps the familiar ``Top matches for "<query>":``
+    heading, while an AI answer or a refusal (quota, timeout) is shown as its
+    own text. An empty answer means nothing was stored for the question (the
+    ``NO_MATCHES`` notice); a non-dict result means ``call_net`` gave up on a
+    slow gateway, which gets the shared timeout text instead. Source links come
+    from :func:`_format_hits`, so the anchor label and reader-local date match
+    ``/ask`` exactly.
+    """
+
+    data = result if isinstance(result, dict) else {}
+    reply = str(data.get("reply") or "").strip()
+    if not reply:
+        # ``call_net`` reports its own hard timeout as ``None``; saying nothing
+        # matched would misattribute a slow gateway to an empty archive.
+        return NO_MATCHES if data else TIMEOUT_REPLY
+
+    if data.get("used_ai") or not data.get("ok"):
+        body = escape(reply)
+    else:
+        body = f"Top matches for \u201c{escape(query)}\u201d:\n\n{escape(reply)}"
+
+    links = _group_source_links(services, data.get("sources"), user_id, lang)
+    if links:
+        body = f"{body}\n\nSources:\n{links}"
+    return body
+
+
+def _group_source_links(
+    services: Any, sources: Any, user_id: int | None, lang: str
+) -> str:
+    """Render up to :data:`GROUP_SOURCE_LINKS` cited messages as HTML lines."""
+
+    if not isinstance(sources, (list, tuple)):
+        return ""
+    hits: list[Any] = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        hits.append(
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    chat_id=source.get("chat_id"),
+                    message_id=source.get("message_id"),
+                    text=str(source.get("label") or ""),
+                    date="",
+                )
+            )
+        )
+        if len(hits) >= GROUP_SOURCE_LINKS:
+            break
+    if not hits:
+        return ""
+    db = getattr(services, "db", None)
+    return _format_hits(
+        hits,
+        getattr(db, "get_group_username", None),
+        tz_name=_reader_timezone(services, user_id),
+        lang=lang,
+        chat_titles=getattr(db, "get_group_title", None),
+    )
 
 
 async def _send_html(
@@ -2068,29 +2154,42 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         return
 
+    sender_id = _sender_id(update)
+    lang = _thinking_lang(services, update)
+    chat = getattr(services, "chat", None)
+
     async with thinking(
         context,
         chat_id,
         enabled=_thinking_enabled(services),
-        lang=_thinking_lang(services, update),
+        lang=lang,
         parse_mode="HTML",
     ) as pending:
-        hits = await services.call(services.search.search, query, chat_id, 10)
-        if not hits:
-            await pending.set(NO_MATCHES)
-            return
-        await pending.set(
-            _search_body(
-                services,
-                hits,
-                query,
-                # A group answer belongs to whoever asked, so the sender's
-                # own clock localizes it -- there is no group timezone.
-                _sender_id(update),
-                _thinking_lang(services, update),
-                "Top matches for ",
+        if chat is None:  # pragma: no cover - build_services always wires it
+            # Wiring guard: without the assistant the group keeps the old
+            # keyword-search reply, so nothing regresses.
+            hits = await services.call(services.search.search, query, chat_id, 10)
+            if not hits:
+                await pending.set(NO_MATCHES)
+                return
+            await pending.set(
+                _search_body(
+                    services, hits, query, sender_id, lang, "Top matches for "
+                )
             )
+            return
+
+        # The answer is grounded in this one group's stored messages only.
+        # ``user_id`` charges the AI quota to the sender; ``requester_id``
+        # localizes dates and attributes the usage event.
+        result = await services.call(
+            chat.answer_group,
+            chat_id,
+            query,
+            requester_id=sender_id or 0,
+            user_id=sender_id,
         )
+        await pending.set(_group_answer_body(services, result, query, sender_id, lang))
 
 
 def _digest_query(args: list[str] | None, default: str, tz_name: str) -> str:
@@ -2352,6 +2451,299 @@ def _free_chat_reply(result: Any) -> str:
     return str(result.get("reply") or "").strip() or _menu_hint()
 
 
+#: ``Task3``, ``done Task3`` and ``stop Task3`` all close that one task.
+_TASK_CLOSE_RE = re.compile(r"^(?:(?:done|stop)\s+)?task\s*(\d+)$", re.IGNORECASE)
+
+#: ``tasks`` lists every open task together with the topic it was opened on.
+_TASK_LIST_RE = re.compile(r"^(?:tasks|task\s+list)$", re.IGNORECASE)
+
+TASK_LIST_HEADER_EN = "Open tasks:"
+TASK_LIST_HEADER_KM = "កិច្ចការដែលកំពុងបើក៖"
+TASK_LIST_EMPTY_EN = "No task is open yet. Send me anything to start Task1."
+TASK_LIST_EMPTY_KM = "មិនទាន់មានកិច្ចការបើកទេ។ សូមផ្ញើអ្វីមួយដើម្បីចាប់ផ្តើម Task1។"
+TASK_ASK_CHOICE_EN = "Which task is this about?"
+TASK_ASK_CHOICE_KM = "តើនេះអំពីកិច្ចការមួយណា?"
+TASK_NEW_EN = "✚ New task"
+TASK_NEW_KM = "✚ កិច្ចការថ្មី"
+TASK_CLOSED_EN = "Closed {label}. Send a new message to start another task."
+TASK_CLOSED_KM = "បានបិទ {label}។ សូមផ្ញើសារថ្មីដើម្បីចាប់ផ្តើមកិច្ចការផ្សេង។"
+TASK_UNKNOWN_EN = "There is no open {label}."
+TASK_UNKNOWN_KM = "មិនមាន {label} ដែលកំពុងបើកទេ។"
+TASK_CAP_EN = "You already keep {count} tasks open:"
+TASK_CAP_KM = "អ្នកកំពុងមានកិច្ចការបើក {count} រួចហើយ៖"
+TASK_CAP_HINT_EN = "Close one with “done TaskN”, then send this message again."
+TASK_CAP_HINT_KM = "សូមបិទមួយដោយ «done TaskN» រួចផ្ញើសារនេះម្តងទៀត។"
+TASK_EXPIRED_EN = "That choice expired. Send the message again."
+TASK_EXPIRED_KM = "ជម្រើសនោះផុតកំណត់ហើយ។ សូមផ្ញើសារនេះម្តងទៀត។"
+TASK_UNAVAILABLE_EN = "Task routing is unavailable."
+TASK_UNAVAILABLE_KM = "ការបែងចែកកិច្ចការមិនអាចប្រើបានទេ។"
+
+#: Telegram caps inline button text at 64 characters, so a topic is clipped.
+_TASK_BUTTON_LIMIT = 60
+
+
+def _task_rows(tasks: Iterable[Any]) -> list[str]:
+    """Return one ``TaskN: topic`` line per open task."""
+
+    return [f"{task.label}: {task.topic}" for task in tasks]
+
+
+def _task_list_text(tasks: list[Any], lang: str) -> str:
+    """Return the ``tasks`` listing, or the "nothing open" sentence."""
+
+    if not tasks:
+        return _secretary_t(lang, TASK_LIST_EMPTY_EN, TASK_LIST_EMPTY_KM)
+    header = _secretary_t(lang, TASK_LIST_HEADER_EN, TASK_LIST_HEADER_KM)
+    return "\n".join([header, *_task_rows(tasks)])
+
+
+def _task_cap_text(tasks: list[Any], lang: str, limit: int) -> str:
+    """Return the refusal shown when the open-task cap is already reached."""
+
+    lines = [
+        _secretary_t(lang, TASK_CAP_EN, TASK_CAP_KM).format(
+            count=len(tasks) or limit
+        ),
+        *_task_rows(tasks),
+        _secretary_t(lang, TASK_CAP_HINT_EN, TASK_CAP_HINT_KM),
+    ]
+    return "\n".join(lines)
+
+
+def _task_choice_markup(tasks: list[Any], lang: str) -> InlineKeyboardMarkup:
+    """Return the inline buttons that let the user pick the intended task.
+
+    ``✚ New task`` comes first so a prompt that belongs to no open thread can
+    always start a fresh one; the open tasks follow, newest first.
+    """
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                _secretary_t(lang, TASK_NEW_EN, TASK_NEW_KM),
+                callback_data="task:attach:0",
+            )
+        ]
+    ]
+    rows.extend(
+        [
+            InlineKeyboardButton(
+                f"{task.label}: {task.topic}"[:_TASK_BUTTON_LIMIT],
+                callback_data=f"task:attach:{task.id}",
+            )
+        ]
+        for task in tasks
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+async def _answer_in_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    text: str,
+    message: Any,
+    task: Any,
+) -> None:
+    """Answer one prompt inside ``task`` using only that task's own history.
+
+    Every reply carries the ``[TaskN] `` header -- the opening answer too -- so
+    a user with several open threads can always tell which one spoke.
+    """
+
+    manager = getattr(services, "tasks", None)
+    chat = getattr(services, "chat", None)
+    if manager is None or chat is None:  # pragma: no cover - wired by build
+        await _send_assistant_reply(context, chat_id, _menu_hint())
+        return
+
+    lang = _free_chat_lang(services, user_id, text)
+    attachment = ""
+    document = getattr(message, "document", None)
+    if document is not None:
+        attachment = await _free_chat_attachment(context, document)
+
+    question = (text or "").strip() or DOCUMENT_QUESTION
+    # Snapshot before recording the new turn: the current question travels as
+    # ``question`` and must not be replayed twice.
+    history = list(task.history) or None
+    await manager.record(task, "user", question)
+    extra = {"history": history} if history else {}
+
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=lang,
+        reply_markup=main_menu_keyboard(),
+    ) as live:
+        result = await services.call(
+            chat.answer,
+            user_id,
+            question,
+            attachment_text=attachment,
+            user_id=user_id,
+            **extra,
+        )
+        reply = _free_chat_reply(result)
+        await live.set(f"[{task.label}] {reply}")
+        await manager.record(task, "assistant", reply)
+        await manager.remember_message(task, live.message_id)
+
+
+async def _run_task_message(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    text: str,
+    message: Any,
+) -> bool:
+    """Route one private follow-up to the task it belongs to.
+
+    Returns:
+        True when this function owned the message (a task command, an answer
+        inside a task, or the "which task?" question). False when the message
+        carries no routing information -- a photo, say -- and must fall
+        through to the plain free-chat answer.
+    """
+
+    manager = getattr(services, "tasks", None)
+    settings = getattr(services, "settings", None)
+    if manager is None or not text:
+        return False
+    if not bool(getattr(settings, "task_manager_enabled", True)):
+        return False
+    if getattr(message, "photo", None):
+        # No vision yet; the photo refusal belongs to the plain chat path.
+        return False
+
+    lang = _free_chat_lang(services, user_id, text)
+
+    close = _TASK_CLOSE_RE.match(text)
+    if close is not None:
+        label = f"Task{int(close.group(1))}"
+        closed = await manager.close(user_id, int(close.group(1)))
+        if closed:
+            en, km = TASK_CLOSED_EN.format(label=label), TASK_CLOSED_KM.format(
+                label=label
+            )
+        else:
+            en, km = TASK_UNKNOWN_EN.format(label=label), TASK_UNKNOWN_KM.format(
+                label=label
+            )
+        await _send_assistant_reply(context, chat_id, _secretary_t(lang, en, km))
+        return True
+
+    if _TASK_LIST_RE.match(text):
+        tasks = await manager.list_open(user_id)
+        await _send_assistant_reply(context, chat_id, _task_list_text(tasks, lang))
+        return True
+
+    # Only the answer path below needs the chat service; commands do not.
+    if getattr(services, "chat", None) is None:
+        return False
+    # Commands above are explicit, so they work regardless of the free-chat
+    # switch; plain follow-ups are not: with ``CHAT_FREE_TEXT=0`` the old menu
+    # hint stays reachable by falling through here.
+    if not bool(getattr(settings, "chat_free_text", True)):
+        return False
+
+    reply_to = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+    route = await manager.route(user_id, text, reply_to)
+    if route.task is not None:
+        await _answer_in_task(
+            context, services, user_id, chat_id, text, message, route.task
+        )
+        return True
+    if route.needs_choice:
+        # Never guess between threads: stash the prompt and let the user pick.
+        await manager.pending(user_id, text)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=_secretary_t(lang, TASK_ASK_CHOICE_EN, TASK_ASK_CHOICE_KM),
+            reply_markup=_task_choice_markup(list(route.candidates), lang),
+        )
+        return True
+
+    task = await manager.open_task(user_id, text)
+    if task is None:
+        tasks = await manager.list_open(user_id)
+        limit = int(getattr(manager, "max_open", 0) or 0)
+        await _send_assistant_reply(
+            context, chat_id, _task_cap_text(tasks, lang, limit)
+        )
+        return True
+    await _answer_in_task(context, services, user_id, chat_id, text, message, task)
+    return True
+
+
+async def on_task_attach(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Attach the pending prompt to the task chosen with an inline button."""
+
+    services = _services(context)
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+
+    match = _TASK_ATTACH_PARSE_RE.match(getattr(query, "data", "") or "")
+    if match is None:
+        await query.answer()
+        return
+
+    manager = getattr(services, "tasks", None)
+    user_id = _sender_id(update)
+    chat_id = _chat_id_of(update)
+    if manager is None or user_id is None or chat_id is None:
+        await query.answer(
+            _secretary_t("en", TASK_UNAVAILABLE_EN, TASK_UNAVAILABLE_KM),
+            show_alert=True,
+        )
+        return
+
+    task_id = int(match.group(1))
+    prompt = await manager.take_pending(user_id)
+    await query.answer()
+    if prompt is None:
+        await _send_assistant_reply(
+            context, chat_id, _secretary_t("en", TASK_EXPIRED_EN, TASK_EXPIRED_KM)
+        )
+        return
+
+    lang = _free_chat_lang(services, user_id, prompt)
+    if task_id <= 0:
+        task = await manager.open_task(user_id, prompt)
+        if task is None:
+            tasks = await manager.list_open(user_id)
+            limit = int(getattr(manager, "max_open", 0) or 0)
+            await _send_assistant_reply(
+                context, chat_id, _task_cap_text(tasks, lang, limit)
+            )
+            return
+        await _answer_in_task(
+            context, services, user_id, chat_id, prompt, None, task
+        )
+        return
+
+    task = await manager.find(user_id, task_id)
+    if task is None:
+        label = f"Task{task_id}"
+        await _send_assistant_reply(
+            context,
+            chat_id,
+            _secretary_t(
+                lang,
+                TASK_UNKNOWN_EN.format(label=label),
+                TASK_UNKNOWN_KM.format(label=label),
+            ),
+        )
+        return
+    await _answer_in_task(context, services, user_id, chat_id, prompt, None, task)
+
+
 async def _run_free_chat(
     context: ContextTypes.DEFAULT_TYPE,
     services: "BotServices",
@@ -2496,6 +2888,19 @@ async def on_private_message(
             )
         return
 
+    # An open thread owns its follow-ups, including questions: "when is the
+    # lab report due" belongs to the thread it started, not to archive search.
+    tasks = getattr(services, "tasks", None)
+    if (
+        tasks is not None
+        and bool(getattr(services.settings, "task_manager_enabled", True))
+        and await tasks.list_open(user_id)
+    ):
+        if await _run_task_message(
+            context, services, user_id, chat_id, text, message
+        ):
+            return
+
     lowered = text.lower()
     if text.endswith("?") or lowered.split()[0] in {
         "ask",
@@ -2522,6 +2927,10 @@ async def on_private_message(
             return
 
     if bool(getattr(services.settings, "chat_free_text", True)):
+        if await _run_task_message(
+            context, services, user_id, chat_id, text, message
+        ):
+            return
         await _run_free_chat(context, services, user_id, chat_id, text, message)
         return
 
@@ -2582,7 +2991,11 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle ``/tasks``: list open tasks ordered by urgency."""
+    """Handle ``/tasks``: list open tasks ordered by urgency.
+
+    When the multi-task manager is on, the open private-chat threads are
+    appended, so ``/tasks`` shows both kinds of task in one place.
+    """
 
     chat_id = _chat_id_of(update)
     user_id = _sender_id(update)
@@ -2593,9 +3006,16 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reply(context, chat_id, _menu_hint())
         return
     result = await services.call(services.assistant.list_schedule, user_id)
-    await _send_assistant_reply(
-        context, chat_id, str((result or {}).get("reply") or _menu_hint())
-    )
+    reply = str((result or {}).get("reply") or _menu_hint())
+    manager = getattr(services, "tasks", None)
+    if manager is not None and bool(
+        getattr(services.settings, "task_manager_enabled", True)
+    ):
+        threads = await manager.list_open(user_id)
+        if threads:
+            lang = _free_chat_lang(services, user_id, "")
+            reply = f"{reply}\n\n{_task_list_text(threads, lang)}"
+    await _send_assistant_reply(context, chat_id, reply)
 
 
 #: Words that turn ``/urgent`` into the recipient's own preference command.
@@ -3023,6 +3443,21 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     args = " ".join(context.args or []).strip()
     services = _services(context)
+    manager = getattr(services, "tasks", None)
+    thread = _TASK_CLOSE_RE.match(args)
+    if thread is not None and manager is not None:
+        # ``/done Task1`` closes an open private-chat thread, not a deadline.
+        task_id = int(thread.group(1))
+        label = f"Task{task_id}"
+        lang = _free_chat_lang(services, user_id, "")
+        if await manager.close(user_id, task_id):
+            en = TASK_CLOSED_EN.format(label=label)
+            km = TASK_CLOSED_KM.format(label=label)
+        else:
+            en = TASK_UNKNOWN_EN.format(label=label)
+            km = TASK_UNKNOWN_KM.format(label=label)
+        await _send_assistant_reply(context, chat_id, _secretary_t(lang, en, km))
+        return
     if services.assistant is None:  # pragma: no cover - defensive wiring guard
         await _reply(context, chat_id, _menu_hint())
         return
@@ -4175,6 +4610,7 @@ def register_handlers(app: Any) -> None:
     )
     app.add_handler(CallbackQueryHandler(on_approve, pattern=_APPROVE_PATTERN))
     app.add_handler(CallbackQueryHandler(on_task_action, pattern=_TASK_PATTERN))
+    app.add_handler(CallbackQueryHandler(on_task_attach, pattern=_TASK_ATTACH_PATTERN))
     app.add_handler(CallbackQueryHandler(on_followup_action, pattern=FOLLOWUP_PATTERN))
     app.add_handler(CallbackQueryHandler(on_purge_action, pattern=_PURGE_PATTERN))
     app.add_handler(

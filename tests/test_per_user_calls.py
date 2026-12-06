@@ -208,11 +208,16 @@ def test_verify_marks_the_number_verified_with_the_right_code() -> None:
 
 
 def test_expired_code_is_refused(monkeypatch) -> None:
-    """A code older than the ten-minute window never verifies a number."""
+    """A code older than the ten-minute window never verifies a number.
+
+    Issue and verify both run on the fake clock so the test cannot expire in
+    real time.
+    """
 
     database = Database(":memory:")
     database.initialize()
     try:
+        monkeypatch.setattr("src.call_me._utc_now", lambda: NOW)
         issued = handle_callme(USER_ID, USER_PHONE, database, make_settings())
         later = NOW + timedelta(minutes=11)
         monkeypatch.setattr("src.call_me._utc_now", lambda: later)

@@ -138,6 +138,13 @@ The bot must be added to a group and approved by a group admin before it
 reads or answers anything. In groups, plain questions are only answered when
 the bot is `@mention`ed or addressed with `/ask`.
 
+An addressed group question is answered by the AI from that authorized group's
+stored messages only — never another group's history and never anyone's private
+archive or tasks — with up to three `t.me` source links listed beneath the
+answer. Without an AI key the group gets the deterministic keyword hits from
+that same group, links included. The number of archived messages in the context
+is the shared `CHAT_CONTEXT_MESSAGES` setting; nothing extra to configure.
+
 Typing `@jumnuybot` in a group shows a shortcut menu (Search, Ask, Today, Deadlines,
 Summary); keep typing after the mention for a live search preview. A typed
 `@jumnuybot ask <question>` (or `search`, `today`, `deadlines`, `summary`, `mytasks`)
@@ -239,6 +246,12 @@ Set `CHAT_FREE_TEXT=0` to restore the old button hint, and `CHAT_DOC_TEXT_LIMIT`
 to cap document text (default 6000 characters). Answers still respect
 `AI_DAILY_QUOTA_PER_USER`; without a `RAYU_API_KEY` the bot quotes your search
 hits instead.
+
+A private message with no open thread opens one, so threads carry ids like `Task1`
+and every reply inside a thread is prefixed `[TaskN] `. Follow-ups route by
+replying to one of the bot's messages or by sharing a word with the topic; an
+ambiguous match asks back with buttons (`✚ New task` plus one per thread) instead
+of guessing. `tasks` lists open threads, `done TaskN` closes one, and five stay open.
 
 ## Conversation digests
 
@@ -387,7 +400,8 @@ pointing **GitHub Pages** at branch `main`, folder `/site`, or by publishing `si
 | Backups | `python scripts/backup_sqlite.py --db jumnuybot.db --out backups` takes a consistent `VACUUM INTO` copy while the bot keeps running; `--keep 14` prunes older files |
 | Restore check | `python scripts/restore_check.py backups/jumnuybot-<stamp>.db` runs `PRAGMA integrity_check` and exits non-zero when the file is not a healthy database |
 | Container | `docker compose up -d bot` builds on `python:3.12-slim`, runs as uid 10001, keeps the database in `./data` and health-checks `/health/live` |
-| Supervisor (macOS) | `scripts/install_launchd.sh` renders `deploy/jumnuybot.launchd.plist` into `~/Library/LaunchAgents/` so launchd restarts the bot after a crash and at login; the script does not load the job itself — `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jumnuybot.plist` does — and `--python PATH` points it at the interpreter |
+| Supervisor (macOS) | `scripts/install_launchd.sh` renders `deploy/jumnuybot.launchd.plist` into `~/Library/LaunchAgents/` so launchd restarts the bot after a crash and at login; the script does not load the job itself — `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jumnuybot.plist` does. It defaults to `.venv/bin/python`, because the framework Python beside the checkout has no APScheduler: the bot would still poll and answer while every reminder, follow-up, automation and retention job silently never ran. `--python PATH` overrides it |
+| Process control | With a supervisor in charge, never use a pidfile: launchd owns the process, so identify it with `launchctl print gui/$(id -u)/com.jumnuybot.bot` or `pgrep -f src.main_bot` and stop it with `launchctl bootout gui/$(id -u)/com.jumnuybot.bot`. Probe `/health/ready`, not `/health/live`: live is 200 whenever the process serves, while ready is 503 when the scheduler or database is unhealthy |
 
 Retention is an explicit policy. A daily job deletes messages older than `RETENTION_DAYS`
 (180 by default); `/purge` deletes on demand (a group admin for the group, a private user
@@ -428,6 +442,8 @@ a purge horizon, so consent withdrawal deletes them **30 days** later.
 | `CHAT_CONTEXT_MESSAGES` | `12` | Archived messages included in the free-form chat context |
 | `CHAT_DOC_TEXT_LIMIT` | `6000` | Character cap on document text sent to the free-form chat |
 | `CHAT_VISION` | unset | Reserved; vision in free-form chat is not implemented yet |
+| `TASK_MAX_OPEN` | `5` | Open multi-task threads allowed per user in private chat |
+| `TASK_MANAGER_ENABLED` | `true` | Route private free-form text to numbered tasks like `Task1` |
 
 `.env.example` lists `HEALTH_PORT=8080` and `JSON_LOGS=1` as example values; the code defaults above are what apply when they are unset.
 

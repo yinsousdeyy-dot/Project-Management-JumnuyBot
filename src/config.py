@@ -64,6 +64,10 @@ class Settings:
     #: Vision in free-form chat is not implemented; kept for forward
     #: compatibility so the setting can be enabled when it ships.
     chat_vision: bool = False
+    #: Route private free-form text through per-user open tasks (``Task1``...).
+    task_manager_enabled: bool = True
+    #: Open tasks one user may keep at once; a further prompt is refused.
+    task_max_open: int = 5
 
 
 def _load_dotenv_if_available() -> None:
@@ -198,6 +202,8 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         chat_context_messages=_env_int(source, "CHAT_CONTEXT_MESSAGES", 12),
         chat_doc_text_limit=_env_int(source, "CHAT_DOC_TEXT_LIMIT", 6000),
         chat_vision=_env_bool(source, "CHAT_VISION", False),
+        task_manager_enabled=_env_bool(source, "TASK_MANAGER_ENABLED", True),
+        task_max_open=_env_int(source, "TASK_MAX_OPEN", 5),
     )
 
 
