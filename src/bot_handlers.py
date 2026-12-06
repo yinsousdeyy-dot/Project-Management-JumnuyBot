@@ -23,8 +23,10 @@ from __future__ import annotations
 import logging
 import re
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from html import escape
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -39,12 +41,15 @@ from telegram import (
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
+    ChosenInlineResultHandler,
     CommandHandler,
     ContextTypes,
+    InlineQueryHandler,
     MessageHandler,
     filters,
 )
 
+from src import inline_mention, secretary
 from src.automation_handlers import (
     AUTOMATION_CALLBACK_PATTERN,
     automation_tick,
@@ -53,15 +58,19 @@ from src.automation_handlers import (
     on_automation_action,
     on_automation_group_message,
 )
+from src.automations import AutomationEngine
 from src.call_me import handle_callme, handle_stopcalls, handle_verify
 from src.conversation_digest import parse_period
 from src.follow_up_handlers import (
     FOLLOWUP_PATTERN,
     followup_tick,
+    manager_for,
     note_group_activity,
     on_followup_action,
     on_followup_text,
 )
+from src.follow_ups import is_forwarded
+from src.health import record_tick
 from src.payment_handlers import cmd_pricing, cmd_subscribe
 from src.personal_assistant import (
     BTN_IMPORTANT,
@@ -111,6 +120,7 @@ __all__ = [
     "on_edited_message",
     "on_error",
     "on_group_text",
+    "on_inline_query",
     "on_my_chat_member",
     "on_private_message",
     "on_purge_action",
@@ -704,6 +714,58 @@ def _digest_period(text: str) -> str | None:
         return None
     match = _DIGEST_PERIOD_RE.search(clean)
     return match.group(0) if match is not None else "today"
+
+
+#: Shortcut ids whose remainder words are forwarded as command arguments.
+#: ``summary`` is excluded: the recap window comes from ``RECAP_HOURS``.
+_ARGUMENT_SHORTCUTS = frozenset({"search", "ask", "today", "deadlines", "mytasks"})
+
+
+def _shortcut_engine(action: str) -> Callable[..., Any] | None:
+    """Return the command handler serving ``action``, or ``None``.
+
+    The lookup runs at call time so a test (or a future override) that replaces
+    the module-level handler is honoured instead of a stale binding.
+    """
+
+    if action == "search":
+        return cmd_search
+    if action == "ask":
+        return cmd_ask
+    if action == "today":
+        return cmd_today
+    if action == "deadlines":
+        return cmd_assignments
+    if action == "summary":
+        return cmd_recap
+    if action == "mytasks":
+        return cmd_mytasks
+    return None
+
+
+async def _run_mention_shortcut(
+    shortcut: tuple[str, list[str]],
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Run the command behind a typed mention shortcut.
+
+    The handler is reused unchanged: only ``context.args`` is swapped for the
+    words that followed the mention, then restored so no later handler sees a
+    mutated context.
+    """
+
+    action, words = shortcut
+    engine = _shortcut_engine(action)
+    if engine is None:  # pragma: no cover - the keyword table and this agree
+        return
+    arguments = list(words) if action in _ARGUMENT_SHORTCUTS else []
+    previous = getattr(context, "args", None)
+    context.args = arguments
+    try:
+        await engine(update, context)
+    finally:
+        context.args = previous
 
 
 # ---------------------------------------------------------------------------
@@ -1405,6 +1467,13 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _reply(context, chat_id, reason)
         return
 
+    # A shortcut keyword after the mention runs the matching command engine,
+    # so ``@bot ask why`` behaves like ``/ask why`` instead of a group search.
+    shortcut = inline_mention.parse_shortcut(query)
+    if shortcut is not None:
+        await _run_mention_shortcut(shortcut, update, context)
+        return
+
     period = _digest_period(query)
     digest = getattr(services, "digest", None)
     if period is not None and digest is not None:
@@ -1877,6 +1946,7 @@ async def reminder_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
             await services.call(assistant.mark_delivered, delivered)
         except Exception:  # noqa: BLE001 - a retry next tick is acceptable
             logger.exception("Could not mark %d reminders as delivered", len(delivered))
+    record_tick()
 
 
 def _format_assignments(
@@ -2316,8 +2386,524 @@ async def on_error(update: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Inline mention picker
+# ---------------------------------------------------------------------------
+
+
+async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Answer an ``@mention`` inline query with the shortcut menu.
+
+    Telegram shows nothing unless the query is answered within a few seconds,
+    so build failures degrade to an empty answer instead of an exception. An
+    inline query carries no chat id, only ``chat_type``; the search preview is
+    scoped to the chats the asker may read.
+    """
+
+    inline_query = getattr(update, "inline_query", None)
+    if inline_query is None:
+        return
+
+    services = _services(context)
+    user = getattr(inline_query, "from_user", None)
+    chat_type = getattr(inline_query, "chat_type", None) or ""
+    try:
+        # ``services.call`` reserves the ``user_id`` keyword for AI quota
+        # attribution, so the reader id is bound into the call itself.
+        build = partial(
+            inline_mention.build_results,
+            str(getattr(inline_query, "query", "") or ""),
+            user_id=getattr(user, "id", 0),
+            chat_type=str(chat_type),
+            db=services.db,
+            settings=services.settings,
+            lang="",
+        )
+        results = await services.call(build)
+    except Exception:  # noqa: BLE001 - the picker must still answer
+        logger.exception("Could not build inline results")
+        results = []
+
+    try:
+        await inline_query.answer(results, cache_time=10)
+    except Exception as error:  # noqa: BLE001 - a Telegram failure must not crash
+        # The error text may embed the token, so only its type is logged.
+        logger.warning(
+            "Could not answer an inline query (%s)", type(error).__name__
+        )
+
+
+async def on_chosen_inline_result(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Log which shortcut a user picked, for the usage meter (no PII)."""
+
+    result = getattr(update, "chosen_inline_result", None)
+    if result is None:
+        return
+    result_id = str(getattr(result, "result_id", "") or "")[:32]
+    if result_id:
+        logger.info("Inline shortcut chosen: %s", result_id)
+
+
+# ---------------------------------------------------------------------------
+# Secretary mode
+# ---------------------------------------------------------------------------
+
+
+def _secretary_settings(services: "BotServices") -> Any:
+    """Return the settings that go with ``services.db`` (never ``None``)."""
+
+    return getattr(services, "settings", None)
+
+
+def _secretary_enabled(services: "BotServices", user_id: int | None) -> bool:
+    """Return whether secretary mode routes this user's private messages."""
+
+    return secretary.is_enabled(
+        getattr(services, "db", None), user_id, _secretary_settings(services)
+    )
+
+
+def _secretary_t(lang: str, en: str, km: str) -> str:
+    """Pick the Khmer or English wording for one reply."""
+
+    return km if lang == "km" else en
+
+
+def _target_row(db: Any, user_id: int, kind: str) -> dict[str, Any] | None:
+    """Return the newest still-open row the bare action should act on.
+
+    ``done`` closes the newest task the user is working on (confirmed first,
+    then candidates); ``dismiss`` closes the newest candidate, which is what a
+    false-positive deadline prompt leaves behind.
+    """
+
+    order = {"confirmed": 0, "candidate": 1, "pending": 2}
+    try:
+        rows = db.list_tasks(user_id=user_id)
+    except Exception:  # noqa: BLE001 - an unreadable store means no target
+        return None
+    open_rows = [
+        row for row in rows if str(row.get("status") or "") in order
+    ]
+    if kind == "dismiss":
+        candidates = [
+            row for row in open_rows if row.get("status") == "candidate"
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda row: int(row.get("id") or 0))
+    if not open_rows:
+        return None
+    return sorted(
+        open_rows,
+        key=lambda row: (
+            order.get(str(row.get("status") or ""), 9),
+            -int(row.get("id") or 0),
+        ),
+    )[0]
+
+
+def _active_follow_up(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Return ``(manager, row)`` for the user's newest active follow-up."""
+
+    try:
+        manager = manager_for(context)
+    except Exception:  # noqa: BLE001 - a broken store means no follow-up
+        return None
+    if manager is None:
+        return None
+    try:
+        active = manager.list_active(user_id)
+    except Exception:  # noqa: BLE001 - a missing table means no follow-up
+        return None
+    return (manager, active[-1]) if active else None
+
+
+async def cmd_secretary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/sec [on|off|status]`` (alias ``/secretary``)."""
+
+    chat_id = _chat_id_of(update) if update is not None else None
+    user_id = _sender_id(update) if update is not None else None
+    services = getattr(context, "bot_data", {}).get("services")
+    if services is None:
+        await _reply(context, chat_id, "Secretary mode is not available right now.")
+        return
+    settings = _secretary_settings(services)
+    args = [str(arg).strip().lower() for arg in (context.args or [])]
+    action = args[0] if args else "status"
+
+    if user_id is None:
+        await _reply(context, chat_id, "I could not tell who you are.")
+        return
+    if action not in {"on", "off", "status", "en", "km", "auto"}:
+        await _reply(
+            context,
+            chat_id,
+            "Usage: /sec on, /sec off or /sec status.",
+        )
+        return
+
+    db = getattr(services, "db", None)
+    if action in {"en", "km", "auto"}:
+        secretary.set_language(db, user_id, action)
+    elif action in {"on", "off"}:
+        secretary.set_enabled(db, user_id, action == "on")
+
+    enabled = secretary.is_enabled(db, user_id, settings)
+    lang = secretary.effective_language(db, user_id, "", settings)
+    if action == "status":
+        state = "on" if enabled else "off"
+        await _reply(
+            context,
+            chat_id,
+            f"Secretary mode is {state}. Language: {lang}.\n"
+            "Send /sec off to hand private chat back to the assistant.",
+        )
+        return
+    if action in {"en", "km", "auto"}:
+        await _reply(context, chat_id, f"Secretary language set to {lang}.")
+        return
+
+    if not enabled:
+        await _reply(
+            context,
+            chat_id,
+            "Secretary mode is off. Private messages go to the assistant again.",
+        )
+        return
+    await _reply(
+        context,
+        chat_id,
+        "Secretary mode is on.\n"
+        "Try: meeting with Dara tomorrow 3pm, remind me to reply to @dara "
+        "by friday, every monday 8am send me this week's deadlines, or /sec status.",
+    )
+
+
+async def _secretary_capture(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    intent: Any,
+    message_id: int | None,
+) -> None:
+    """Store a candidate task and ask the user to confirm it."""
+
+    db = services.db
+    due_iso = intent.due_at.astimezone(timezone.utc).isoformat() if intent.due_at else None
+    assignment_id = await services.call(
+        db.add_assignment,
+        intent.title,
+        due_iso,
+        source_chat_id=chat_id,
+        source_message_id=message_id,
+        owner_user_id=user_id,
+        status="candidate",
+    )
+    if not assignment_id:
+        await _reply(context, chat_id, "I could not save that task.")
+        return
+    row = await services.call(db.get_assignment, int(assignment_id))
+    if not row:
+        await _reply(context, chat_id, "I could not save that task.")
+        return
+    tz_name = getattr(services.settings, "default_timezone", "UTC") or "UTC"
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=_deadline_prompt(row, tz_name),
+            parse_mode="HTML",
+            reply_markup=_deadline_keyboard(int(assignment_id)),
+        )
+    except Exception:  # pragma: no cover - the user may have blocked the bot
+        logger.debug("Could not send the secretary card to chat %s", chat_id)
+
+
+async def _secretary_list(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    lang: str,
+) -> None:
+    """Reply with the caller's open tasks, one 🔗 per sourced row."""
+
+    rows = await services.call(services.db.list_tasks, user_id=user_id)
+    body = _format_assignments(rows or [], services.db.get_group_username)
+    if not body:
+        await _reply(
+            context,
+            chat_id,
+            _secretary_t(
+                lang,
+                "Nothing open right now. Send me a sentence with a date to add one.",
+                "មិនមានការងារនៅសល់ទេ។ ផ្ញើប្រយោគដែលមានកាលបរិច្ឆេទមកខ្ញុំ។",
+            ),
+        )
+        return
+    header = _secretary_t(lang, "On your plate:", "ការងាររបស់អ្នក៖")
+    await _reply(context, chat_id, f"{header}\n\n{body}")
+
+
+async def _secretary_one_line(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    intent: Any,
+) -> None:
+    """Apply reply/done/dismiss/snooze to one target and confirm in a line."""
+
+    lang = intent.lang if intent is not None else "en"
+    target = _active_follow_up(context, user_id)
+
+    if intent.kind == "reply":
+        if target is None:
+            await _reply(
+                context,
+                chat_id,
+                _secretary_t(lang, "No open follow-up to mark as replied.", "មិនមានការតាមដានបើកទេ។"),
+            )
+            return
+        manager, row = target
+        done = await services.call(
+            manager.mark_replied, user_id, int(row["id"])
+        )
+        await _reply(
+            context,
+            chat_id,
+            _secretary_t(lang, "Marked replied.", "បានសម្គាល់ថាឆ្លើយរួច។")
+            if done
+            else _secretary_t(lang, "I could not update that follow-up.", "មិនអាចធ្វើបច្ចុប្បន្នភាពបានទេ។"),
+        )
+        return
+
+    if intent.kind == "snooze":
+        if target is not None:
+            manager, follow_up = target
+            hours = 1
+            if intent.due_at is not None:
+                delta = intent.due_at - datetime.now(timezone.utc)
+                hours = max(1, int(delta.total_seconds() // 3600))
+            await services.call(
+                manager.snooze, user_id, int(follow_up["id"]), hours
+            )
+            await _reply(
+                context,
+                chat_id,
+                _secretary_t(lang, "Snoozed. I will nudge you later.", "បានពន្យារ។ ខ្ញុំនឹងរំលឹកពេលក្រោយ។"),
+            )
+            return
+        task = _target_row(services.db, user_id, "snooze")
+        if task is None:
+            await _reply(
+                context,
+                chat_id,
+                _secretary_t(lang, "Nothing open to snooze.", "មិនមានអ្វីត្រូវពន្យារទេ។"),
+            )
+            return
+        new_due = intent.due_at or (datetime.now(timezone.utc) + timedelta(hours=24))
+        await services.call(
+            services.db.update_assignment,
+            int(task["id"]),
+            due_date=new_due.astimezone(timezone.utc).isoformat(),
+        )
+        await _reply(
+            context,
+            chat_id,
+            _secretary_t(lang, "Snoozed.", "បានពន្យារ។"),
+        )
+        return
+
+    task = _target_row(services.db, user_id, intent.kind)
+    if task is None:
+        if intent.kind == "dismiss":
+            await _reply(
+                context,
+                chat_id,
+                _secretary_t(lang, "No candidate to dismiss.", "មិនមានអ្វីត្រូវបោះបង់ទេ។"),
+            )
+        else:
+            await _reply(
+                context,
+                chat_id,
+                _secretary_t(lang, "Nothing open to close.", "មិនមានការងារបើកទេ។"),
+            )
+        return
+    status = "done" if intent.kind == "done" else "dismissed"
+    await services.call(services.db.update_assignment, int(task["id"]), status=status)
+    title = " ".join(str(task.get("title") or "").split())[:60]
+    verb = "Done" if status == "done" else "Dismissed"
+    await _reply(context, chat_id, f"{verb}: {title}" if title else verb)
+
+
+async def _secretary_automation(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    intent: Any,
+) -> None:
+    """Store a recurring rule and summarise it in one reply."""
+
+    engine = AutomationEngine(
+        services.db, getattr(services, "settings", None)
+    )
+    try:
+        result = await services.call(engine.create, user_id, intent.raw, scope_chat_id=None)
+    except Exception:  # noqa: BLE001 - never break the private text loop
+        logger.exception("Could not create a secretary automation")
+        await _reply(context, chat_id, "I could not save that automation.")
+        return
+    result = result or {}
+    rule = result.get("automation") or {}
+    if not result.get("ok"):
+        await _reply(
+            context, chat_id, str(result.get("message") or "I could not read that rule.")
+        )
+        return
+    summary = str(rule.get("summary") or (intent.rule or {}).get("summary") or "")
+    note = " (already saved)" if result.get("deduped") else ""
+    await _reply(
+        context,
+        chat_id,
+        f"Automation #{rule.get('id')} created{note}.\n{summary}\n\n"
+        "Use /automations to manage it.",
+    )
+
+
+async def _secretary_follow_up(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    intent: Any,
+    message: Any,
+) -> None:
+    """Store a follow-up from the trigger sentence and send its card."""
+
+    manager = manager_for(context)
+    if manager is None:
+        await _reply(context, chat_id, "I could not save that follow-up.")
+        return
+    try:
+        if is_forwarded(message):
+            row = await services.call(
+                manager.create_from_forward, user_id, message, intent.raw, None
+            )
+        else:
+            row = await services.call(
+                manager.create_from_text, user_id, intent.raw, None
+            )
+    except Exception:  # noqa: BLE001 - a store failure must not kill the loop
+        logger.exception("Could not store a secretary follow-up")
+        await _reply(context, chat_id, "I could not save that follow-up.")
+        return
+    if not row:
+        await _reply(
+            context,
+            chat_id,
+            "I can keep track of that, but I need to know who and what.\n"
+            "Try: remind me to reply to @dara about the lab report by Friday",
+        )
+        return
+    try:
+        text, markup = manager.card(row)
+        await context.bot.send_message(
+            chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=markup
+        )
+    except Exception:  # pragma: no cover - the user may have blocked the bot
+        logger.debug("Could not deliver a secretary follow-up card")
+
+
+async def on_secretary_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Route one private text message through secretary mode.
+
+    Registered in the same handler group as, and immediately before,
+    :func:`on_private_message`. A message that is not a secretary intent is
+    delegated to that handler byte-for-byte, so the assistant route is
+    unchanged. Nothing here ever confirms a task on the user's behalf.
+    """
+
+    services = getattr(context, "bot_data", {}).get("services")
+    message = getattr(update, "effective_message", None)
+    if message is None:
+        message = getattr(update, "message", None)
+    text = getattr(message, "text", None)
+    if text is None:
+        text = getattr(message, "caption", None)
+    text = (text or "").strip()
+
+    user_id = _sender_id(update)
+    chat_id = _chat_id_of(update)
+    if (
+        services is None
+        or user_id is None
+        or chat_id is None
+        or not _secretary_enabled(services, user_id)
+    ):
+        await on_private_message(update, context)
+        return
+
+    settings = services.settings
+    intent = secretary.detect_intent(
+        text,
+        now=datetime.now(timezone.utc),
+        tz=str(getattr(settings, "default_timezone", "UTC") or "UTC"),
+        user_id=user_id,
+        db=services.db,
+    )
+
+    if intent.kind in {"task", "reminder"}:
+        await _secretary_capture(
+            context,
+            services,
+            user_id,
+            chat_id,
+            intent,
+            getattr(message, "message_id", None),
+        )
+        return
+    if intent.kind == "follow_up":
+        await _secretary_follow_up(
+            context, services, user_id, chat_id, intent, message
+        )
+        return
+    if intent.kind == "automation":
+        await _secretary_automation(context, services, user_id, chat_id, intent)
+        return
+    if intent.kind == "list":
+        await _secretary_list(context, services, user_id, chat_id, intent.lang)
+        return
+    if intent.kind in {"reply", "done", "dismiss", "snooze"}:
+        await _secretary_one_line(context, services, user_id, chat_id, intent)
+        return
+
+    await on_private_message(update, context)
+
+
+# ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
+
+
+def _registration_settings(app: Any) -> Any:
+    """Return the settings behind ``app``, or ``None`` when unavailable.
+
+    ``register_handlers`` also runs against minimal test recorders that carry
+    no ``bot_data``; those simply fall back to the default feature set.
+    """
+
+    bot_data = getattr(app, "bot_data", None)
+    if not isinstance(bot_data, dict):
+        return None
+    services = bot_data.get("services")
+    return getattr(services, "settings", None)
 
 
 def register_handlers(app: Any) -> None:
@@ -2358,6 +2944,16 @@ def register_handlers(app: Any) -> None:
     )
     app.add_handler(CommandHandler("pricing", cmd_pricing))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
+    app.add_handler(CommandHandler(["sec", "secretary"], cmd_secretary))
+
+    # The inline picker is a distinct update type, so it lives in the default
+    # group 0 alongside the other update kinds without competing for messages.
+    # It is skipped entirely when shortcuts are disabled: no handler means the
+    # bot never appears in Telegram's @mention list.
+    settings = _registration_settings(app)
+    if settings is None or bool(getattr(settings, "inline_shortcuts", True)):
+        app.add_handler(InlineQueryHandler(on_inline_query))
+        app.add_handler(ChosenInlineResultHandler(on_chosen_inline_result))
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )

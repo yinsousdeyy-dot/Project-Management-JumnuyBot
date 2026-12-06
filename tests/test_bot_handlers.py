@@ -30,7 +30,9 @@ from telegram import (
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
+    ChosenInlineResultHandler,
     CommandHandler,
+    InlineQueryHandler,
     MessageHandler,
 )
 
@@ -923,9 +925,17 @@ def test_register_handlers_registers_every_command_and_error_handler() -> None:
         "automations",
         "pricing",
         "subscribe",
+        "sec",
+        "secretary",
     }
 
     assert any(isinstance(h, ChatMemberHandler) for h in app.handlers)
     assert any(isinstance(h, CallbackQueryHandler) for h in app.handlers)
     assert any(isinstance(h, MessageHandler) for h in app.handlers)
+    assert [h.callback for h in app.handlers if isinstance(h, InlineQueryHandler)] == [
+        bot_handlers.on_inline_query
+    ]
+    assert [
+        h.callback for h in app.handlers if isinstance(h, ChosenInlineResultHandler)
+    ] == [bot_handlers.on_chosen_inline_result]
     assert app.error_handlers == [bot_handlers.on_error]
