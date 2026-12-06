@@ -387,6 +387,7 @@ pointing **GitHub Pages** at branch `main`, folder `/site`, or by publishing `si
 | Backups | `python scripts/backup_sqlite.py --db jumnuybot.db --out backups` takes a consistent `VACUUM INTO` copy while the bot keeps running; `--keep 14` prunes older files |
 | Restore check | `python scripts/restore_check.py backups/jumnuybot-<stamp>.db` runs `PRAGMA integrity_check` and exits non-zero when the file is not a healthy database |
 | Container | `docker compose up -d bot` builds on `python:3.12-slim`, runs as uid 10001, keeps the database in `./data` and health-checks `/health/live` |
+| Supervisor (macOS) | `scripts/install_launchd.sh` renders `deploy/jumnuybot.launchd.plist` into `~/Library/LaunchAgents/` so launchd restarts the bot after a crash and at login; the script does not load the job itself — `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jumnuybot.plist` does — and `--python PATH` points it at the interpreter |
 
 Retention is an explicit policy. A daily job deletes messages older than `RETENTION_DAYS`
 (180 by default); `/purge` deletes on demand (a group admin for the group, a private user

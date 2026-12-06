@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for a macOS LaunchAgent that supervises the JumnuyBot worker.
+
+  scripts/install_launchd.sh substitutes the two placeholder tokens below:
+  the ProgramArguments[0] token becomes the absolute path of the interpreter
+  the operator runs, and the WorkingDirectory token becomes the absolute path
+  of this checkout.
+
+  WorkingDirectory must be the repository root: src/config.py loads .env by
+  cwd-relative discovery, and .env lives at the repo root. No secret belongs
+  in this file - the bot reads the token and API keys from .env itself.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.jumnuybot.bot</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PYTHON__</string>
+		<string>-m</string>
+		<string>src.main_bot</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>__REPO_ROOT__</string>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!-- Restart only after a non-zero exit, never after a clean exit 0. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+
+	<!-- Seconds between restarts, so a crash loop cannot hammer Telegram. -->
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>JSON_LOGS</key>
+		<string>1</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+		<key>HEALTH_PORT</key>
+		<string>8080</string>
+	</dict>
+
+	<key>StandardOutPath</key>
+	<string>/Users/mac/Library/Logs/jumnuybot/launchd.out.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>/Users/mac/Library/Logs/jumnuybot/launchd.err.log</string>
+</dict>
+</plist>
