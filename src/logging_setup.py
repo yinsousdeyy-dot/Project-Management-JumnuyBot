@@ -21,7 +21,7 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 __all__ = [
     "LEGACY_FORMAT",
@@ -53,17 +53,26 @@ _CONTEXT_KEYS = ("request_id", "chat_id", "user_id")
 _installed_handler: logging.Handler | None = None
 
 
-def redact(text: str) -> str:
-    """Return ``text`` with Telegram tokens and Rayu keys replaced by ``***``.
+def redact(text: str, secrets: Iterable[str] = ()) -> str:
+    """Return ``text`` with credentials replaced by ``***``.
 
     Args:
         text: Arbitrary text, typically a log message.
+        secrets: Credential values the caller already holds. They are masked
+            literally, before the shape-based patterns, so a rotated or
+            unusual-format token is still hidden. Values shorter than 8
+            characters are ignored, since masking a common word would blank
+            out unrelated text.
 
     Returns:
         The same text with every secret-shaped substring masked.
     """
 
-    masked = _TELEGRAM_TOKEN_RE.sub(_REDACTED, str(text))
+    masked = str(text)
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= 8:
+            masked = masked.replace(secret, _REDACTED)
+    masked = _TELEGRAM_TOKEN_RE.sub(_REDACTED, masked)
     return _RAYU_KEY_RE.sub(_REDACTED, masked)
 
 

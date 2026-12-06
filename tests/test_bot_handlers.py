@@ -848,6 +848,12 @@ def test_error_handler_replies_and_never_leaks_the_token(
     assert call.kwargs["text"] == bot_handlers.ERROR_TEXT
     assert token not in call.kwargs["text"]
     assert token not in caplog.text
+    # The reason must now be visible so the next incident is diagnosable, with
+    # the token masked literally even though it has an unusual shape.
+    assert "Invalid token" in caplog.text
+    assert bot_handlers._error_reason(RuntimeError(f"Invalid token: {token}"), secrets=(token,)) == (
+        "Invalid token: ***"
+    )
 
 
 def test_error_handler_tolerates_missing_update(services: Any) -> None:

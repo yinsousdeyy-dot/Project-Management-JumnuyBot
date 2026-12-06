@@ -4,8 +4,8 @@ Every handler is a thin adapter over the Sprint 3 modules held in
 :class:`~src.bot_services.BotServices` (read from
 ``context.bot_data["services"]``). The module owns three concerns:
 
-* **Message chunking** -- Telegram rejects messages longer than 4096
-  characters, so :func:`chunk_text` splits output on paragraph boundaries when
+* **Message chunking** -- Telegram rejects messages longer than 4096 UTF-16
+  code units, so :func:`chunk_text` splits output on paragraph boundaries when
   possible and hard-splits otherwise.
 * **Address detection** -- in groups the bot only answers when explicitly
   mentioned (``@botname``) or replied to, while messages are always ingested
@@ -27,7 +27,7 @@ import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from html import escape
+from html import escape, unescape
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -41,6 +41,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
@@ -74,6 +75,7 @@ from src.follow_up_handlers import (
 )
 from src.follow_ups import is_forwarded
 from src.health import record_tick
+from src.logging_setup import redact
 from src.payment_handlers import cmd_pricing, cmd_subscribe
 from src.personal_assistant import (
     BTN_IMPORTANT,
@@ -138,7 +140,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: Telegram's hard limit for a single text message, in characters.
+#: Telegram's hard limit for a single text message, in UTF-16 code units
+#: (the unit Telegram itself counts, where an emoji costs 2).
 CHAT_MESSAGE_LIMIT = 4096
 
 #: Maximum length of a search-result excerpt.
@@ -304,21 +307,81 @@ PURGE_NOT_YOURS = "Only the owner of this archive can confirm its purge."
 # ---------------------------------------------------------------------------
 
 
+def _utf16_len(text: str) -> int:
+    """Return ``text``'s length in UTF-16 code units, as Telegram counts it.
+
+    Python's ``len`` counts code points, so an emoji or any other astral
+    character costs 1 there but 2 in UTF-16. Encoding to UTF-16 little-endian
+    and halving the byte count gives the real cost without guessing widths.
+    """
+
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _sanitize_text(text: str) -> str:
+    """Return ``text`` with any unpaired surrogate replaced by ``U+FFFD``.
+
+    A lone surrogate (possible in text decoded from bytes with
+    ``surrogateescape``) cannot be encoded to UTF-16 or serialised as JSON, so
+    both :func:`_utf16_len` and Telegram itself would reject it. Replacing it
+    at the boundary keeps :func:`chunk_text` total: it must never raise inside
+    the publish path, where an exception would lose the answer.
+
+    A correctly ordered surrogate *pair* is left alone, so an astral character
+    stored as two code points still becomes one character rather than two
+    replacement marks.
+    """
+
+    try:
+        text.encode("utf-16-le")
+    except UnicodeEncodeError:
+        return "".join(_without_lone_surrogates(text))
+    return text
+
+
+def _without_lone_surrogates(text: str) -> Iterable[str]:
+    """Yield ``text`` with surrogate pairs combined and lone halves replaced.
+
+    A pair becomes the single astral character it represents, and any unpaired
+    half becomes ``U+FFFD`` so the result is always encodable as UTF-16.
+    """
+
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if 0xD800 <= ord(char) <= 0xDBFF and index + 1 < length:
+            low = text[index + 1]
+            if 0xDC00 <= ord(low) <= 0xDFFF:
+                # Python refuses to encode a surrogate pair as two code points,
+                # so fold it back into the single astral character it stands for.
+                yield chr(0x10000 + ((ord(char) - 0xD800) << 10) + (ord(low) - 0xDC00))
+                index += 2
+                continue
+        yield "\ufffd" if 0xD800 <= ord(char) <= 0xDFFF else char
+        index += 1
+
+
 def chunk_text(text: str, limit: int = CHAT_MESSAGE_LIMIT) -> list[str]:
-    """Split ``text`` into non-empty chunks of at most ``limit`` characters.
+    """Split ``text`` into non-empty chunks of at most ``limit`` UTF-16 units.
 
     Paragraphs (separated by blank lines) are kept together when they fit, and
-    long lines are hard-split so Telegram's 4096-character ceiling is never
-    exceeded. Whitespace-only input yields an empty list; no returned chunk is
-    empty or whitespace-only.
+    long lines are hard-split so Telegram's 4096-unit ceiling is never
+    exceeded. The limit is measured in UTF-16 code units -- the unit Telegram
+    itself enforces, in which an emoji or any astral character costs 2 -- not
+    Python code points, so an emoji-rich reply cannot slip past the check and
+    be rejected with a 400. Whitespace-only input yields an empty list; no
+    returned chunk is empty or whitespace-only.
 
     Args:
         text: The text to split. Non-string values are coerced via ``str``;
             ``None`` is treated as empty.
-        limit: Maximum chunk length. Values below 1 are clamped to 1.
+        limit: Maximum chunk length in UTF-16 code units. Values below 1 are
+            clamped to 1.
 
     Returns:
-        A list of non-empty strings, each at most ``limit`` characters long.
+        A list of non-empty strings, each at most ``limit`` UTF-16 code units
+        long.
     """
 
     if text is None:
@@ -327,7 +390,7 @@ def chunk_text(text: str, limit: int = CHAT_MESSAGE_LIMIT) -> list[str]:
         text = str(text)
 
     size = max(int(limit), 1)
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _sanitize_text(text).replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.strip():
         return []
 
@@ -340,34 +403,58 @@ def chunk_text(text: str, limit: int = CHAT_MESSAGE_LIMIT) -> list[str]:
             chunks.append(current)
         current = ""
 
+    def hard_split(piece_limit: int, paragraph: str) -> str:
+        """Cut ``paragraph`` into pieces fitting ``piece_limit`` UTF-16 units.
+
+        The cut point is found by accumulating whole characters, so a surrogate
+        pair is never split in half. A newline inside the budget is preferred
+        as a boundary, matching the previous behaviour. Returns the leftover
+        tail, which still fits and belongs to the next chunk.
+        """
+
+        remaining = paragraph
+        while _utf16_len(remaining) > piece_limit:
+            used = 0
+            cut = 0
+            while cut < len(remaining):
+                cost = _utf16_len(remaining[cut])
+                if used + cost > piece_limit:
+                    break
+                used += cost
+                cut += 1
+            if cut <= 0:
+                # A single character wider than the limit (only possible with
+                # a tiny custom limit): take it whole rather than emit nothing.
+                cut = 1
+            split_at = remaining.rfind("\n", 0, cut + 1)
+            if split_at <= 0 or not remaining[:split_at].strip():
+                split_at = cut
+            piece = remaining[:split_at].strip()
+            if piece:
+                chunks.append(piece)
+            remaining = remaining[split_at:].lstrip("\n")
+        return remaining
+
     for paragraph in normalized.split("\n\n"):
         if not paragraph.strip():
             # Collapse repeated blank lines; paragraphs already carry text.
             continue
 
         candidate = f"{current}\n\n{paragraph}" if current else paragraph
-        if len(candidate) <= size:
+        if _utf16_len(candidate) <= size:
             current = candidate
             continue
 
         flush()
 
-        if len(paragraph) <= size:
+        if _utf16_len(paragraph) <= size:
             current = paragraph
             continue
 
         # Hard-split an oversized paragraph, preferring newline boundaries.
-        remaining = paragraph
-        while len(remaining) > size:
-            split_at = remaining.rfind("\n", 0, size + 1)
-            if split_at <= 0 or not remaining[:split_at].strip():
-                split_at = size
-            piece = remaining[:split_at].strip()
-            if piece:
-                chunks.append(piece)
-            remaining = remaining[split_at:].lstrip("\n")
-        if remaining.strip():
-            current = remaining
+        tail = hard_split(size, paragraph)
+        if tail.strip():
+            current = tail
 
     flush()
     return [chunk for chunk in chunks if chunk.strip()]
@@ -622,6 +709,47 @@ THINKING_EMPTY = "I couldn't find an answer."
 #: How often the typing action is renewed; Telegram hides it after ~5 s.
 TYPING_REFRESH_SECONDS = 4.0
 
+#: Longest error reason written to the log, so one message cannot flood it.
+ERROR_REASON_LIMIT = 200
+
+#: HTML tag shape, used only to downgrade a rejected body to plain text.
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def _error_reason(
+    error: BaseException | None,
+    limit: int = ERROR_REASON_LIMIT,
+    secrets: Iterable[str] = (),
+) -> str:
+    """Return a redacted, length-capped description of ``error`` for the log.
+
+    Telegram errors can carry the bot token in their message, so the text is
+    passed through :func:`~src.logging_setup.redact` -- with any known
+    credential masked literally as well -- before it is ever logged.
+    """
+
+    if error is None:
+        return "none"
+    reason = redact(str(error), secrets)
+    if len(reason) > limit:
+        reason = reason[: max(limit - 3, 0)] + "..."
+    return reason
+
+
+def _configured_secrets(context: Any) -> tuple[str, ...]:
+    """Return credentials this process already holds, for literal masking."""
+
+    services = getattr(context, "bot_data", None)
+    settings = getattr(services.get("services"), "settings", None) if services else None
+    token = getattr(settings, "telegram_bot_token", None)
+    return (token,) if isinstance(token, str) and token else ()
+
+
+def _plain_text(text: str) -> str:
+    """Return ``text`` with HTML tags dropped and the common entities decoded."""
+
+    return unescape(_HTML_TAG_RE.sub("", str(text)))
+
 
 class _Thinking:
     """Mutable handle yielded by :func:`thinking`.
@@ -696,27 +824,110 @@ class _Thinking:
 
         bot = self._context.bot
         if self.placeholder_id is None:
-            for chunk in chunks:
+            await self._send_chunks(bot, chunks)
+            return
+
+        try:
+            await bot.edit_message_text(
+                chat_id=self._chat_id,
+                message_id=self.placeholder_id,
+                text=chunks[0],
+                parse_mode=self.parse_mode,
+            )
+        except BadRequest as error:
+            if "message is not modified" in str(error).lower():
+                # The placeholder already shows this text: nothing to send.
+                logger.debug("Placeholder already held the answer in chat %s", self._chat_id)
+                return
+            logger.warning(
+                "Could not edit the placeholder in chat %s (%s); sending instead",
+                self._chat_id,
+                _error_reason(error),
+            )
+            await self._redeliver(bot, chunks)
+            return
+        except Exception as error:  # noqa: BLE001 - a lost answer is worse
+            logger.warning(
+                "Could not edit the placeholder in chat %s (%s); sending instead",
+                self._chat_id,
+                _error_reason(error),
+            )
+            await self._redeliver(bot, chunks)
+            return
+        # The edit worked, so the placeholder now holds the answer: send only the
+        # tail, and never delete the message the reader is looking at.
+        await self._send_chunks(bot, chunks[1:])
+
+    async def _redeliver(self, bot: Any, chunks: list[str]) -> None:
+        """Send the whole answer after a failed edit, then drop the spinner."""
+
+        await self._send_chunks(bot, chunks)
+        await self._delete_placeholder(bot)
+
+    async def _send_chunks(self, bot: Any, chunks: list[str]) -> None:
+        """Deliver ``chunks`` with ``send_message``, never raising.
+
+        Used for the tail of a successfully edited answer and, via
+        :meth:`_redeliver`, for the whole answer when the edit failed or no
+        placeholder was shown. A malformed HTML body (a hard split can land
+        inside a tag) is retried once as stripped plain text so the answer
+        still reaches the reader instead of vanishing into a 400.
+        """
+
+        for chunk in chunks:
+            try:
                 await bot.send_message(
                     chat_id=self._chat_id,
                     text=chunk,
                     reply_markup=self.reply_markup,
                     parse_mode=self.parse_mode,
                 )
-            return
+            except BadRequest as error:
+                if self.parse_mode is None:
+                    logger.error(
+                        "Could not deliver a chunk to chat %s (%s)",
+                        self._chat_id,
+                        _error_reason(error),
+                    )
+                    continue
+                logger.warning(
+                    "Retrying a chunk for chat %s as plain text (%s)",
+                    self._chat_id,
+                    _error_reason(error),
+                )
+                try:
+                    await bot.send_message(
+                        chat_id=self._chat_id,
+                        text=_plain_text(chunk),
+                        reply_markup=self.reply_markup,
+                        parse_mode=None,
+                    )
+                except Exception as retry_error:  # noqa: BLE001 - never raise
+                    logger.error(
+                        "Could not deliver a chunk to chat %s (%s)",
+                        self._chat_id,
+                        _error_reason(retry_error),
+                    )
+            except Exception as error:  # noqa: BLE001 - never raise
+                logger.error(
+                    "Could not deliver a chunk to chat %s (%s)",
+                    self._chat_id,
+                    _error_reason(error),
+                )
 
-        await bot.edit_message_text(
-            chat_id=self._chat_id,
-            message_id=self.placeholder_id,
-            text=chunks[0],
-            parse_mode=self.parse_mode,
-        )
-        for chunk in chunks[1:]:
-            await bot.send_message(
-                chat_id=self._chat_id,
-                text=chunk,
-                reply_markup=self.reply_markup,
-                parse_mode=self.parse_mode,
+    async def _delete_placeholder(self, bot: Any) -> None:
+        """Best-effort removal of the spinner; a failure is only logged."""
+
+        if self.placeholder_id is None:
+            return
+        try:
+            await bot.delete_message(chat_id=self._chat_id, message_id=self.placeholder_id)
+            self.placeholder_id = None
+        except Exception as error:  # noqa: BLE001 - a lingering spinner is cosmetic
+            logger.debug(
+                "Could not delete the placeholder in chat %s (%s)",
+                self._chat_id,
+                _error_reason(error),
             )
 
     async def show_placeholder(self, text: str) -> None:
@@ -3335,13 +3546,18 @@ async def cmd_stopcalls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def on_error(update: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log an update-processing failure and reply briefly, never re-raising.
 
-    Exception text is deliberately not logged because Telegram errors such as
+    The failure reason is logged redacted and length-capped: without it the
+    only clue used to be the exception class, which made a real Telegram
+    rejection (for example a 400 from ``editMessageText``) unidentifiable.
+    Unredacted text is never logged because Telegram errors such as
     ``InvalidToken`` embed the token in their message.
     """
 
     error = getattr(context, "error", None)
     logger.error(
-        "Unhandled error while processing an update (%s)", type(error).__name__
+        "Unhandled error while processing an update (%s): %s",
+        type(error).__name__,
+        _error_reason(error, secrets=_configured_secrets(context)),
     )
 
     chat_id = _chat_id_of(update) if update is not None else None

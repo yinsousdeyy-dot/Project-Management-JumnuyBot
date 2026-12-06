@@ -166,9 +166,11 @@ archive so search and recap can use them; that archive is scoped to your chat
 id and never merged into a group.
 
 Slow AI answers show a `⏳ Thinking…` placeholder that is edited in place once
-the answer is ready, so nothing is deleted and re-sent. Answers that finish in
-under 400 ms skip the placeholder entirely. Set `THINKING_INDICATOR=0` to turn
-the placeholder off; group ingestion never triggers it.
+the answer is ready, so the reader sees one message rather than a deleted and
+re-sent one. If Telegram rejects that edit, the answer is sent as a new message
+and the placeholder is removed. Answers that finish in under 400 ms skip the
+placeholder entirely. Set `THINKING_INDICATOR=0` to turn the placeholder off;
+group ingestion never triggers it.
 
 ### Urgent messages to another person
 
