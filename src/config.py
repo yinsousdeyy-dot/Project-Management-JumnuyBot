@@ -55,6 +55,15 @@ class Settings:
     urgent_require_verified: bool = True
     #: Show a ``⏳`` placeholder that is edited into slow AI answers.
     thinking_indicator: bool = True
+    #: Answer unrecognised private text from the user's own archive and tasks.
+    chat_free_text: bool = True
+    #: Archived messages included in the free-form chat context.
+    chat_context_messages: int = 12
+    #: Character cap on document text forwarded to the free-form chat.
+    chat_doc_text_limit: int = 6000
+    #: Vision in free-form chat is not implemented; kept for forward
+    #: compatibility so the setting can be enabled when it ships.
+    chat_vision: bool = False
 
 
 def _load_dotenv_if_available() -> None:
@@ -185,6 +194,10 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         reply_keyboard=_env_bool(source, "REPLY_KEYBOARD", True),
         urgent_require_verified=_env_bool(source, "URGENT_REQUIRE_VERIFIED", True),
         thinking_indicator=_env_bool(source, "THINKING_INDICATOR", True),
+        chat_free_text=_env_bool(source, "CHAT_FREE_TEXT", True),
+        chat_context_messages=_env_int(source, "CHAT_CONTEXT_MESSAGES", 12),
+        chat_doc_text_limit=_env_int(source, "CHAT_DOC_TEXT_LIMIT", 6000),
+        chat_vision=_env_bool(source, "CHAT_VISION", False),
     )
 
 

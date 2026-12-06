@@ -856,9 +856,15 @@ def test_card_without_a_link_keeps_the_action_buttons() -> None:
 
 
 def test_private_handler_delegates_non_matching_text() -> None:
-    """Ordinary private text still reaches ``on_private_message`` exactly once."""
+    """Ordinary private text still reaches ``on_private_message`` exactly once.
 
-    services = make_services()
+    Free-form chat answers such text by default, so this pins the delegation
+    path to ``CHAT_FREE_TEXT=0``.
+    """
+
+    services = build_services(
+        make_settings(chat_free_text=False), db=Database(":memory:")
+    )
     context = make_context(services)
     calls: list[tuple[Any, Any]] = []
     original = bot_handlers.on_private_message

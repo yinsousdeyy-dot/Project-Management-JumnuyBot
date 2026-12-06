@@ -277,7 +277,11 @@ def test_command_mention_in_private_reaches_cmd_ask_cleanly(monkeypatch: Any) ->
 
 
 def test_mention_for_another_bot_is_not_rewritten(monkeypatch: Any) -> None:
-    """A command aimed at a different bot is never executed as ours."""
+    """A command aimed at a different bot is never executed as ours.
+
+    With free-form chat on (the default) such text is answered, never run as a
+    command; this pins the delegation route to ``CHAT_FREE_TEXT=0``.
+    """
 
     calls: list[list[str]] = []
 
@@ -290,7 +294,10 @@ def test_mention_for_another_bot_is_not_rewritten(monkeypatch: Any) -> None:
     monkeypatch.setattr(bot_handlers, "cmd_ask", fake)
     monkeypatch.setattr(bot_handlers, "on_private_message", delegate)
 
-    drive_private("/ask@otherbot what is photosynthesis", make_services())
+    drive_private(
+        "/ask@otherbot what is photosynthesis",
+        make_services(make_settings(chat_free_text=False)),
+    )
 
     assert calls == [["delegated"]]
 

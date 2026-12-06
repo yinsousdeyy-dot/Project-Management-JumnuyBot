@@ -38,6 +38,7 @@ from src.ai_usage import UsageMeter, quota_subject
 from src.announcement_summary import AnnouncementSummarizer
 from src.assignment_manager import AssignmentManager, ReminderScheduler
 from src.call_escalation import CallEscalator
+from src.chat_assistant import ChatAssistant
 from src.config import Database, Settings, load_settings
 from src.conversation_digest import ConversationDigest
 from src.group_connector import GroupConnector
@@ -57,6 +58,7 @@ NETWORK_CALLABLES: frozenset[str] = frozenset(
         "UrgencyAnalyzer",
         "StudyAssistant",
         "CallEscalator",
+        "ChatAssistant",
     }
 )
 
@@ -211,6 +213,7 @@ class BotServices:
     study: StudyAssistant | None = None
     digest: ConversationDigest | None = None
     usage: UsageMeter | None = None
+    chat: ChatAssistant | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def call(
@@ -372,6 +375,7 @@ def build_services(
     reminders = ReminderScheduler(database, resolved)
     assignments = AssignmentManager(database, resolved, scheduler=reminders)
     study = StudyAssistant(database, resolved, client=summarizer_client, usage=usage)
+    chat = ChatAssistant(database, resolved, search=search, usage=usage)
 
     return BotServices(
         settings=resolved,
@@ -390,4 +394,5 @@ def build_services(
         assignments=assignments,
         study=study,
         usage=usage,
+        chat=chat,
     )

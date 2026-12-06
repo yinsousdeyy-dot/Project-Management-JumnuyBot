@@ -226,6 +226,18 @@ reaches the assistant unchanged. A capture is never confirmed for you: it stores
 sets the reply language. `SECRETARY_MODE=0` turns the router off deployment-wide and
 `SECRETARY_LANGUAGE` (`auto`, `en` or `km`) picks the default when a user has no preference.
 
+### Free-form chat
+
+Text that is not a button, a question or a dated task is still answered: the bot
+replies from your own private archive (the last `CHAT_CONTEXT_MESSAGES` messages
+from 30 days), your top search hits and your open tasks, with due dates in your
+timezone. A document is downloaded and its text added as context; photos are
+refused in words because vision is not implemented (`CHAT_VISION` is reserved).
+Set `CHAT_FREE_TEXT=0` to restore the old button hint, and `CHAT_DOC_TEXT_LIMIT`
+to cap document text (default 6000 characters). Answers still respect
+`AI_DAILY_QUOTA_PER_USER`; without a `RAYU_API_KEY` the bot quotes your search
+hits instead.
+
 ## Conversation digests
 
 `/today`, `/week` and `/month` (and natural requests such as
@@ -409,6 +421,10 @@ a purge horizon, so consent withdrawal deletes them **30 days** later.
 | `HEALTH_PORT` | unset | Port for `/health/live` and `/health/ready`; unset or `0` disables the server |
 | `JSON_LOGS` | unset | `1` emits one JSON object per log line, otherwise plain text |
 | `JUMNUY_ADMIN_ENABLED` | unset | `1` allows the separate admin console to start |
+| `CHAT_FREE_TEXT` | `true` | Answer unrecognised private text from your own archive and tasks |
+| `CHAT_CONTEXT_MESSAGES` | `12` | Archived messages included in the free-form chat context |
+| `CHAT_DOC_TEXT_LIMIT` | `6000` | Character cap on document text sent to the free-form chat |
+| `CHAT_VISION` | unset | Reserved; vision in free-form chat is not implemented yet |
 
 `.env.example` lists `HEALTH_PORT=8080` and `JSON_LOGS=1` as example values; the code defaults above are what apply when they are unset.
 

@@ -233,18 +233,33 @@ class RayuClient:
 
         return f"{self.base_url.rstrip('/')}/chat/completions"
 
-    def complete(self, prompt: str) -> str:
-        """Send ``prompt`` to the gateway and return the assistant text.
+    def chat(
+        self, messages: list[dict[str, Any]], *, max_tokens: int | None = None
+    ) -> str:
+        """Send an OpenAI-format conversation and return the assistant text.
+
+        Args:
+            messages: Chat messages, each with ``role`` (``system``, ``user``
+                or ``assistant``) and ``content``.
+            max_tokens: Optional generation budget. ``None`` keeps
+                :data:`MAX_TOKENS`, so the summarizer's payload is unchanged.
 
         Raises:
             requests.HTTPError: When the gateway responds with a non-2xx
                 status. Callers that must not fail should catch exceptions.
         """
 
+        prepared = [
+            {
+                "role": str(message.get("role") or "user"),
+                "content": str(message.get("content") or ""),
+            }
+            for message in messages
+        ]
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": MAX_TOKENS,
+            "messages": prepared,
+            "max_tokens": MAX_TOKENS if max_tokens is None else int(max_tokens),
             "stream": False,
         }
         headers = {
@@ -267,10 +282,16 @@ class RayuClient:
         if self.on_usage is not None:
             try:
                 # Character-based estimate: ~4 characters per token.
-                self.on_usage(len(prompt) // 4, len(answer) // 4)
+                prompt_chars = sum(len(item["content"]) for item in prepared)
+                self.on_usage(prompt_chars // 4, len(answer) // 4)
             except Exception:  # noqa: BLE001 - metering must never break a reply
                 pass
         return answer
+
+    def complete(self, prompt: str) -> str:
+        """Send a single ``prompt`` and return the assistant text."""
+
+        return self.chat([{"role": "user", "content": prompt}])
 
 
 # ---------------------------------------------------------------------------

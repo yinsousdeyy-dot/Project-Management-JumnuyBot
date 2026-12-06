@@ -308,10 +308,14 @@ def test_snooze_moves_the_active_follow_up_forward(monkeypatch: Any) -> None:
 
 
 def test_chat_is_delegated_to_the_assistant(monkeypatch: Any) -> None:
-    """Ordinary questions keep the existing assistant route."""
+    """Ordinary questions keep the existing assistant route.
+
+    With free-form chat on (the default) a ``chat`` intent is answered here;
+    this pins the delegation path to ``CHAT_FREE_TEXT=0``.
+    """
 
     calls = delegate_spy(monkeypatch)
-    services = make_services()
+    services = make_services(make_settings(chat_free_text=False))
     context = make_context(services)
     update = Update(update_id=9, message=make_message("what is photosynthesis"))
 

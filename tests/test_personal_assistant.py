@@ -720,9 +720,13 @@ def test_message_with_deadline_is_scheduled_automatically() -> None:
 
 
 def test_plain_text_without_deadline_gets_the_hint() -> None:
-    """Unrecognized text replies with the button hint instead of guessing."""
+    """Unrecognized text replies with the button hint instead of guessing.
 
-    services = make_services()
+    Free-form chat answers such text by default; this pins the old menu-hint
+    behaviour to ``CHAT_FREE_TEXT=0`` so both routes stay covered.
+    """
+
+    services = make_services(make_settings(chat_free_text=False))
     context = make_context(services)
 
     asyncio.run(

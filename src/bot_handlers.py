@@ -93,6 +93,7 @@ from src.personal_assistant import (
 )
 from src.retention import ensure_policy, retention_tick
 from src.source_references import format_message_date, message_link, render_hit, render_sources
+from src.study_assistant import _extract_text_from_bytes
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
     from src.bot_services import BotServices
@@ -2079,6 +2080,123 @@ _BUTTON_PROMPTS: dict[str, str] = {
     ),
 }
 
+#: Free-form chat has no vision yet, so a photo is answered in words.
+PHOTO_UNSUPPORTED_EN = (
+    "I can't read images yet — send the text or a document and I'll help."
+)
+PHOTO_UNSUPPORTED_KM = (
+    "ខ្ញុំមិនអាចអានរូបភាពបាននៅឡើយទេ — សូមផ្ញើអត្ថបទ ឬឯកសារ ខ្ញុំនឹងជួយ។"
+)
+
+#: Asked instead of an empty question when only a caption/document arrived.
+DOCUMENT_QUESTION = "Summarize the attached document."
+
+
+def _free_chat_lang(services: "BotServices", user_id: int, text: str) -> str:
+    """Return ``en`` or ``km`` for a free-form reply.
+
+    Khmer script in the question always wins, so a bilingual user who types
+    Khmer gets a Khmer answer; otherwise the stored preference and
+    ``SECRETARY_LANGUAGE`` decide, exactly like every other private reply.
+    """
+
+    if secretary._KH_RE.search(text or ""):
+        return "km"
+    try:
+        return secretary.effective_language(
+            services.db, user_id, text, services.settings
+        )
+    except Exception:  # noqa: BLE001 - the label is cosmetic, never fail on it
+        return "en"
+
+
+async def _free_chat_attachment(
+    context: ContextTypes.DEFAULT_TYPE, document: Any
+) -> str:
+    """Download ``document`` and return its plain text, or ``""`` on failure."""
+
+    try:
+        file_id = getattr(document, "file_id", "") or ""
+        tg_file = await context.bot.get_file(file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+    except Exception:  # noqa: BLE001 - an attachment is optional context
+        logger.debug("Could not download a free-form chat document")
+        return ""
+    name = getattr(document, "file_name", "") or "document.txt"
+    try:
+        return _extract_text_from_bytes(name, raw)
+    except Exception:  # noqa: BLE001 - unreadable bytes carry no context
+        logger.debug("Could not extract text from a free-form chat document")
+        return ""
+
+
+def _free_chat_reply(result: Any) -> str:
+    """Turn whatever ``services.call`` returned into the text to publish."""
+
+    if isinstance(result, str):
+        return result.strip() or _menu_hint()
+    if not isinstance(result, dict):
+        # ``call_net`` reports a timeout as ``None``.
+        return "That took too long — please try again."
+    return str(result.get("reply") or "").strip() or _menu_hint()
+
+
+async def _run_free_chat(
+    context: ContextTypes.DEFAULT_TYPE,
+    services: "BotServices",
+    user_id: int,
+    chat_id: int,
+    text: str,
+    message: Any,
+) -> None:
+    """Answer an unrecognised private message from the user's own archive.
+
+    Scope is the private archive only: ``chat_id == user_id``, so the answer
+    can never quote a group. A photo is refused in words (no vision yet), a
+    document is downloaded and its text forwarded as extra context, and the
+    model call runs through :meth:`BotServices.call` so the daily quota and the
+    AI timeout apply.
+    """
+
+    lang = _free_chat_lang(services, user_id, text)
+    chat = getattr(services, "chat", None)
+    if chat is None:  # pragma: no cover - build_services always wires it
+        await _send_assistant_reply(context, chat_id, _menu_hint())
+        return
+
+    if getattr(message, "photo", None):
+        await _send_assistant_reply(
+            context,
+            chat_id,
+            _secretary_t(lang, PHOTO_UNSUPPORTED_EN, PHOTO_UNSUPPORTED_KM),
+        )
+        return
+
+    attachment = ""
+    document = getattr(message, "document", None)
+    if document is not None:
+        attachment = await _free_chat_attachment(context, document)
+
+    question = (text or "").strip() or DOCUMENT_QUESTION
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=lang,
+        reply_markup=main_menu_keyboard(),
+    ) as live:
+        result = await services.call(
+            chat.answer,
+            user_id,
+            question,
+            attachment_text=attachment,
+            user_id=user_id,
+        )
+        # ``services.call`` charges the quota to ``user_id`` and bounds the
+        # call with ``ai_timeout_seconds``; the first positional carries the
+        # archive owner, so no duplicate keyword is passed to ``answer``.
+        await live.set(_free_chat_reply(result))
+
 
 async def on_private_message(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -2191,6 +2309,10 @@ async def on_private_message(
         if has_deadline is not None:
             await _run_assistant(context, user_id, chat_id, PENDING_SCHEDULE, text)
             return
+
+    if bool(getattr(services.settings, "chat_free_text", True)):
+        await _run_free_chat(context, services, user_id, chat_id, text, message)
+        return
 
     await _send_assistant_reply(context, chat_id, _menu_hint())
 
@@ -3750,6 +3872,16 @@ async def on_secretary_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     if intent.kind in {"reply", "done", "dismiss", "snooze"}:
         await _secretary_one_line(context, services, user_id, chat_id, intent)
+        return
+    if (
+        intent.kind == "chat"
+        and bool(getattr(settings, "chat_free_text", True))
+        and getattr(services, "chat", None) is not None
+    ):
+        # Free-form answers stay in the private archive; with the feature off,
+        # or with every other intent kind, the assistant below keeps owning
+        # the message exactly as before.
+        await _run_free_chat(context, services, user_id, chat_id, text, message)
         return
 
     await on_private_message(update, context)
