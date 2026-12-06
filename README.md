@@ -156,6 +156,7 @@ field. Each button sends its label as a normal message, and the bot routes it:
 | `🔎 Search` | Searches stored text, captions, documents and photos, with `t.me` links |
 | `📝 Summary` | One-tap recap of the last `RECAP_HOURS` plus open tasks and what is due soon |
 | `📅 Schedule` | Requires a deadline in the text, stores the task and its reminders |
+| `📋 My Tasks` | Lists the tasks assigned to you (`/mytasks`) |
 
 A button press either acts immediately (`⚡ Urgent submit report tomorrow 5pm`)
 or asks for the details first. Plain private text is also routed: a question is
@@ -163,6 +164,25 @@ searched, text containing a date is scheduled, and anything else returns a
 short hint. Your own private messages, photos and documents are stored in your
 archive so search and recap can use them; that archive is scoped to your chat
 id and never merged into a group.
+
+Slow AI answers show a `⏳ Thinking…` placeholder that is edited in place once
+the answer is ready, so nothing is deleted and re-sent. Answers that finish in
+under 400 ms skip the placeholder entirely. Set `THINKING_INDICATOR=0` to turn
+the placeholder off; group ingestion never triggers it.
+
+### Urgent messages to another person
+
+`/urgent @sassdah the server is down` replies with that person's availability
+and three buttons: `📞 Call now`, `⏰ Schedule`, `✉️ Send as message`. Calls only
+dial a number the recipient verified through `/callme` and `/verify`, and never
+a number typed by the sender; an unverified recipient gets the call refusal and
+the message instead. Senders are limited to three urgent messages an hour, each
+call still counts against `CALL_BUDGET_MONTHLY`, and `/urgent off|on|status`
+lets the recipient mute calls while scheduled texts keep arriving. The keyboard
+exists only in the bot's private chat: Telegram does not let a bot add buttons to
+another user's chat. Set `REPLY_KEYBOARD=0` to omit it, and
+`URGENT_REQUIRE_VERIFIED=0` to hide the call button for unverified recipients
+(the call is still refused).
 
 ### Urgency and phone escalation
 

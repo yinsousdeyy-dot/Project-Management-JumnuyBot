@@ -51,6 +51,10 @@ class Settings:
     secretary_mode: bool = True
     secretary_language: str = "auto"
     inline_shortcuts: bool = True
+    reply_keyboard: bool = True
+    urgent_require_verified: bool = True
+    #: Show a ``⏳`` placeholder that is edited into slow AI answers.
+    thinking_indicator: bool = True
 
 
 def _load_dotenv_if_available() -> None:
@@ -178,6 +182,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         secretary_mode=_env_bool(source, "SECRETARY_MODE", True),
         secretary_language=_secretary_language(source),
         inline_shortcuts=_env_bool(source, "INLINE_SHORTCUTS", True),
+        reply_keyboard=_env_bool(source, "REPLY_KEYBOARD", True),
+        urgent_require_verified=_env_bool(source, "URGENT_REQUIRE_VERIFIED", True),
+        thinking_indicator=_env_bool(source, "THINKING_INDICATOR", True),
     )
 
 
@@ -568,6 +575,19 @@ class Database:
             return ""
         value = rows[0]["username"]
         return str(value).strip() if value else ""
+
+    def get_group_title(self, chat_id: int) -> str:
+        """Return a group's human title (``""`` when unknown).
+
+        Search results label a deep link with the group name, because a bare
+        ``t.me`` URL tells the reader nothing about where it leads.
+        """
+
+        rows = self.query("SELECT title FROM groups WHERE chat_id = ?", (chat_id,))
+        if not rows:
+            return ""
+        value = rows[0].get("title")
+        return value.strip() if isinstance(value, str) else ""
 
     # -- messages ----------------------------------------------------------
 

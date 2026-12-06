@@ -24,7 +24,7 @@ from telegram import (
     User,
 )
 
-from src import automation_handlers, bot_handlers, follow_up_handlers
+from src import automation_handlers, bot_handlers, follow_up_handlers, urgent
 from src.bot_services import build_services
 from src.config import Database, Settings
 from src.personal_assistant import (
@@ -41,6 +41,8 @@ from src.personal_assistant import (
     pop_pending,
     set_pending,
 )
+
+BTN_MYTASKS = urgent.BTN_MYTASKS
 
 USER_ID = 500
 BOT_ID = 999
@@ -204,15 +206,22 @@ def assistant_for(
 # ---------------------------------------------------------------------------
 
 
-def test_keyboard_has_all_five_labels_and_is_persistent() -> None:
-    """The reply keyboard shows exactly the five assistant actions."""
+def test_keyboard_has_all_six_labels_and_is_persistent() -> None:
+    """The reply keyboard shows the five assistant actions plus My Tasks."""
 
     keyboard = bot_handlers.main_menu_keyboard()
 
     assert isinstance(keyboard, ReplyKeyboardMarkup)
     labels = [button.text for row in keyboard.keyboard for button in row]
-    assert labels == list(MENU_BUTTONS)
-    assert labels == [BTN_URGENT, BTN_IMPORTANT, BTN_SEARCH, BTN_SUMMARY, BTN_SCHEDULE]
+    assert labels == [
+        BTN_URGENT,
+        BTN_IMPORTANT,
+        BTN_SEARCH,
+        BTN_SUMMARY,
+        BTN_SCHEDULE,
+        BTN_MYTASKS,
+    ]
+    assert labels[:5] == list(MENU_BUTTONS)
     assert keyboard.is_persistent is True
     assert keyboard.resize_keyboard is True
 
@@ -276,7 +285,8 @@ def test_private_start_sends_the_keyboard() -> None:
     labels = [
         button.text for row in call.kwargs["reply_markup"].keyboard for button in row
     ]
-    assert labels == list(MENU_BUTTONS)
+    assert labels[:5] == list(MENU_BUTTONS)
+    assert labels[-1] == BTN_MYTASKS
     assert "/ask" in call.kwargs["text"]
 
 

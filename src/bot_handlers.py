@@ -20,14 +20,16 @@ stored in ``context.bot_data`` and the bot methods supplied by the test double.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import warnings
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from html import escape
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import (
@@ -38,6 +40,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.constants import ChatAction
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
@@ -49,7 +52,7 @@ from telegram.ext import (
     filters,
 )
 
-from src import inline_mention, secretary
+from src import inline_mention, secretary, urgent
 from src.automation_handlers import (
     AUTOMATION_CALLBACK_PATTERN,
     automation_tick,
@@ -89,7 +92,7 @@ from src.personal_assistant import (
     set_pending,
 )
 from src.retention import ensure_policy, retention_tick
-from src.source_references import message_link, render_sources
+from src.source_references import format_message_date, message_link, render_hit, render_sources
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids import cycles
     from src.bot_services import BotServices
@@ -107,6 +110,7 @@ __all__ = [
     "cmd_flashcards",
     "cmd_month",
     "cmd_mytasks",
+    "cmd_urgent_prefs",
     "cmd_quiz",
     "cmd_remind",
     "cmd_stopcalls",
@@ -124,9 +128,11 @@ __all__ = [
     "on_my_chat_member",
     "on_private_message",
     "on_purge_action",
+    "on_urgent_action",
     "register_handlers",
     "reminder_tick",
     "retention_tick",
+    "thinking",
 ]
 
 logger = logging.getLogger(__name__)
@@ -184,7 +190,7 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("today", "Summarize today's announcements"),
     ("week", "Summarize this week's conversation"),
     ("month", "Summarize this month's conversation"),
-    ("urgent", "Triage a task and escalate critical ones"),
+    ("urgent", "Send an urgent message, or triage your own task"),
     ("important", "Store a task that matters"),
     ("search", "Find stored messages, photos and files"),
     ("recap", "Summarize recent activity and open tasks"),
@@ -516,25 +522,17 @@ def _purge_summary(result: dict[str, Any], keep_days: int | None) -> str:
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     """Build the persistent assistant keyboard shown in private chats.
 
-    The five buttons sit directly above the input field, which is what the
-    user sees in the reference screenshot. Button presses arrive as ordinary
-    text messages carrying the label, so :func:`on_private_message` matches
-    them with :func:`~src.personal_assistant.is_menu_button`.
+    The six buttons sit directly above the input field. Button presses arrive
+    as ordinary text messages carrying the label, so the private handler chain
+    maps them back to their commands with
+    :func:`~src.urgent.command_for_label`.
 
     Returns:
-        A two-column reply keyboard with all five assistant actions.
+        The shared three-row reply keyboard from
+        :func:`~src.urgent.reply_keyboard`.
     """
 
-    return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton(BTN_URGENT), KeyboardButton(BTN_IMPORTANT)],
-            [KeyboardButton(BTN_SEARCH), KeyboardButton(BTN_SUMMARY)],
-            [KeyboardButton(BTN_SCHEDULE)],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Type a task, deadline or question...",
-    )
+    return urgent.reply_keyboard()
 
 
 def _menu_hint() -> str:
@@ -542,7 +540,7 @@ def _menu_hint() -> str:
 
     return (
         "Use the buttons above the input bar:\n"
-        + "\n".join(f"- {label}" for label in MENU_BUTTONS)
+        + "\n".join(f"- {label}" for label in urgent.LABEL_COMMANDS)
     )
 
 
@@ -611,6 +609,254 @@ async def _reply(context: ContextTypes.DEFAULT_TYPE, target: Any, text: str) -> 
         await context.bot.send_message(chat_id=chat_id, text=chunk)
 
 
+#: Placeholder shown while an answer is still being produced.
+THINKING_LABELS: dict[str, str] = {
+    "en": "⏳ Thinking…",
+    "km": "⏳ កំពុងគិត…",
+}
+
+#: Shown when a finished answer turned out to be empty.
+THINKING_EMPTY = "I couldn't find an answer."
+
+#: How often the typing action is renewed; Telegram hides it after ~5 s.
+TYPING_REFRESH_SECONDS = 4.0
+
+
+class _Thinking:
+    """Mutable handle yielded by :func:`thinking`.
+
+    ``set`` publishes the final answer (editing the placeholder when one is
+    visible) and ``fail`` publishes an error in its place.
+    """
+
+    def __init__(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        *,
+        enabled: bool,
+        label: str,
+        reply_markup: Any = None,
+        parse_mode: str | None = None,
+    ) -> None:
+        self._context = context
+        self._chat_id = chat_id
+        self.enabled = enabled
+        self.label = label
+        self.reply_markup = reply_markup
+        self.parse_mode = parse_mode
+        self.placeholder_id: int | None = None
+        self.done = False
+        #: Serialises the placeholder send against the final publish, so a
+        #: slow answer can never leave a stray placeholder after the text.
+        self.lock = asyncio.Lock()
+
+    async def set(self, text: str) -> None:
+        """Publish ``text``, editing the visible placeholder when there is one."""
+
+        await self._publish(text)
+
+    async def fail(self, text: str) -> None:
+        """Publish ``text`` as the error result of the failed work."""
+
+        await self._publish(text or ERROR_TEXT)
+
+    async def fail_if_visible(self, text: str) -> None:
+        """Replace a visible placeholder with ``text``; never send a new one.
+
+        Taking the lock waits out an in-flight placeholder send, so a failure
+        can neither leave a spinner behind nor race a second error message.
+        """
+
+        async with self.lock:
+            if self.done or self.placeholder_id is None:
+                return
+            await self._publish_locked(text or ERROR_TEXT)
+
+    async def _publish(self, text: str) -> None:
+        async with self.lock:
+            await self._publish_locked(text)
+
+    async def _publish_locked(self, text: str) -> None:
+        if self.done:
+            return
+        self.done = True
+        if not self._chat_id:
+            # No resolvable chat means nowhere to send; never target ``0``.
+            return
+
+        chunks = chunk_text(text)
+        if not chunks:
+            chunks = [THINKING_EMPTY]
+        elif self.placeholder_id is not None and chunks[0] == self.label:
+            # A final answer identical to the placeholder would leave the
+            # spinner on screen, so fall back to the explicit empty text.
+            chunks = [THINKING_EMPTY, *chunks[1:]]
+
+        bot = self._context.bot
+        if self.placeholder_id is None:
+            for chunk in chunks:
+                await bot.send_message(
+                    chat_id=self._chat_id,
+                    text=chunk,
+                    reply_markup=self.reply_markup,
+                    parse_mode=self.parse_mode,
+                )
+            return
+
+        await bot.edit_message_text(
+            chat_id=self._chat_id,
+            message_id=self.placeholder_id,
+            text=chunks[0],
+            parse_mode=self.parse_mode,
+        )
+        for chunk in chunks[1:]:
+            await bot.send_message(
+                chat_id=self._chat_id,
+                text=chunk,
+                reply_markup=self.reply_markup,
+                parse_mode=self.parse_mode,
+            )
+
+    async def show_placeholder(self, text: str) -> None:
+        """Send the placeholder once, unless the answer already went out."""
+
+        async with self.lock:
+            if self.done or self.placeholder_id is not None:
+                return
+            sent = await self._context.bot.send_message(
+                chat_id=self._chat_id,
+                text=text,
+                reply_markup=self.reply_markup,
+                parse_mode=self.parse_mode,
+            )
+            self.placeholder_id = _message_id_of(sent)
+
+
+async def _quietly(task: "asyncio.Task[Any] | None") -> None:
+    """Await ``task`` while swallowing its cancellation or failure."""
+
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        pass
+
+
+def _message_id_of(sent: Any) -> int | None:
+    """Return the ``message_id`` of a sent Telegram message, if it has one."""
+
+    value = getattr(sent, "message_id", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _thinking_enabled(services: Any) -> bool:
+    """Return whether the ``⏳`` placeholder is enabled for this deployment."""
+
+    settings = getattr(services, "settings", None)
+    return bool(getattr(settings, "thinking_indicator", True))
+
+
+def _thinking_lang(
+    services: Any, update: Any = None, *, user_id: int | None = None
+) -> str:
+    """Return the reply language (``en``/``km``) for the placeholder label.
+
+    ``user_id`` covers helpers that know the user but never see the update, so
+    a Khmer-only reader still gets the Khmer placeholder.
+    """
+
+    db = getattr(services, "db", None)
+    settings = getattr(services, "settings", None)
+    message = getattr(update, "effective_message", None) if update is not None else None
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    sender_id = _sender_id(update) if update is not None else user_id
+    try:
+        return secretary.effective_language(db, sender_id, text, settings)
+    except Exception:  # noqa: BLE001 - the label is cosmetic, never fail on it
+        return "en"
+
+
+@asynccontextmanager
+async def thinking(
+    context: ContextTypes.DEFAULT_TYPE,
+    target: Any,
+    *,
+    enabled: bool,
+    label: str = "",
+    lang: str = "en",
+    fast_ms: int = 400,
+    reply_markup: Any = None,
+    parse_mode: str | None = None,
+) -> AsyncIterator[_Thinking]:
+    """Send a typing action and show one placeholder only when work is slow.
+
+    A ``fast_ms`` sleep task races the caller's body: whichever of
+    ``show_placeholder`` and ``set`` takes the shared lock first wins, so a
+    quick answer cancels the placeholder instead of flashing it, and a slow one
+    shows exactly one message that ``set`` later edits in place.
+    """
+
+    chat_id = _chat_id_of(target)
+    text = label or THINKING_LABELS.get(lang, THINKING_LABELS["en"])
+    handle = _Thinking(
+        context,
+        chat_id or 0,
+        enabled=enabled,
+        label=text,
+        reply_markup=reply_markup,
+        parse_mode=parse_mode,
+    )
+    if chat_id is None or not enabled:
+        yield handle
+        return
+
+    bot = context.bot
+    stop = asyncio.Event()
+
+    async def keep_typing() -> None:
+        while not stop.is_set():
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            except Exception:  # pragma: no cover - the action is cosmetic only
+                logger.debug("Could not send a typing action to chat %s", chat_id)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=TYPING_REFRESH_SECONDS)
+            except asyncio.TimeoutError:
+                continue
+
+    async def show_placeholder_when_slow() -> None:
+        try:
+            await asyncio.sleep(max(int(fast_ms), 0) / 1000)
+        except asyncio.CancelledError:  # pragma: no cover - fast answers
+            return
+        try:
+            await handle.show_placeholder(text)
+        except Exception:  # pragma: no cover - delivery is best effort
+            logger.debug("Could not send the thinking placeholder to %s", chat_id)
+
+    typing_task = asyncio.create_task(keep_typing())
+    placeholder_task: asyncio.Task[Any] | None = None
+    try:
+        placeholder_task = asyncio.create_task(show_placeholder_when_slow())
+        yield handle
+    except Exception:
+        # Only a visible placeholder needs rewriting: a fast failure has sent
+        # nothing yet, and ``on_error`` delivers the single error notice.
+        try:
+            await handle.fail_if_visible(ERROR_TEXT)
+        except Exception:  # pragma: no cover - Telegram may be down
+            logger.debug("Could not publish the error text to %s", chat_id)
+        raise
+    finally:
+        stop.set()
+        await _quietly(placeholder_task)
+        await _quietly(typing_task)
+
+
 def _ingest_payload(update: Update) -> dict[str, Any]:
     """Build the minimal Telegram-shaped payload the ingestor understands."""
 
@@ -652,15 +898,44 @@ def _ingest_payload(update: Update) -> dict[str, Any]:
     }
 
 
-def _format_hits(hits: Iterable[Any], username_lookup: Any = None) -> str:
-    """Render ranked search hits as numbered lines with links and excerpts.
+def _lookup(callback: Any, chat_id: int) -> str:
+    """Return ``callback(chat_id)`` as text, or ``""`` when it is unusable.
+
+    Both lookups behind a hit (public username, group title) are cosmetic: a
+    broken database must degrade one link label, never hide the result.
+    """
+
+    if not callable(callback):
+        return ""
+    try:
+        raw = callback(chat_id)
+    except Exception:  # noqa: BLE001 - labels are best effort
+        return ""
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _format_hits(
+    hits: Iterable[Any],
+    username_lookup: Any = None,
+    *,
+    tz_name: str = "UTC",
+    lang: str = "en",
+    chat_titles: Any = None,
+) -> str:
+    """Render ranked search hits as HTML lines with labelled links.
+
+    The body is sent with ``parse_mode="HTML"``, so excerpts are escaped and
+    the deep link lives in an anchor instead of being pasted as bare text: a
+    ``t.me/c/...`` URL only resolves for people already in the group.
 
     Args:
         hits: Search hits exposing ``message`` with ``chat_id``/``message_id``.
         username_lookup: Optional ``chat_id -> str`` callable resolving a group's
-            public username so links are ``t.me/<username>/<id>`` instead of the
-            unresolvable ``/c/`` form. Omitted, output is the historical
-            best-effort ``/c/`` link.
+            public username so links are ``t.me/<username>/<id>``.
+        tz_name: IANA zone of the reader; dates are rendered in that clock.
+        lang: ``"km"`` renders Khmer date names.
+        chat_titles: Optional ``chat_id -> str`` callable resolving a group
+            title, used as the anchor label.
     """
 
     lines: list[str] = []
@@ -668,25 +943,88 @@ def _format_hits(hits: Iterable[Any], username_lookup: Any = None) -> str:
         message = getattr(hit, "message", None)
         if message is None:
             continue
-        excerpt = _excerpt(getattr(message, "text", "")) or "(no text)"
-        date = str(getattr(message, "date", "") or "")
         chat_id = getattr(message, "chat_id", 0)
-        username = ""
-        if callable(username_lookup):
-            try:
-                raw = username_lookup(chat_id)
-            except Exception:  # noqa: BLE001 - links are best effort
-                raw = ""
-            if isinstance(raw, str):
-                username = raw
-        link = message_link(chat_id, getattr(message, "message_id", 0), username)
-        entry = f"{index}. {excerpt}"
-        if date:
-            entry += f" ({date})"
-        if link:
-            entry += f"\n{link}"
-        lines.append(entry)
+        lines.append(
+            render_hit(
+                index,
+                chat_id,
+                getattr(message, "message_id", 0),
+                _excerpt(getattr(message, "text", "")) or "(no text)",
+                getattr(message, "date", "") or "",
+                username=_lookup(username_lookup, chat_id),
+                title=_lookup(chat_titles, chat_id),
+                tz_name=tz_name,
+                lang=lang,
+            )
+        )
     return "\n\n".join(lines)
+
+
+def _reader_timezone(services: Any, user_id: int | None) -> str:
+    """Return the IANA zone the search results should be shown in.
+
+    A private chat belongs to one reader, so their stored profile wins. In a
+    group the bot answers whoever asked, so the ``SENDER``'s zone is used --
+    never the group's configured zone, which belongs to nobody in particular.
+    """
+
+    settings = getattr(services, "settings", None)
+    fallback = str(getattr(settings, "default_timezone", "UTC") or "UTC")
+    db = getattr(services, "db", None)
+    getter = getattr(db, "get_user", None)
+    if not callable(getter) or not isinstance(user_id, int) or isinstance(user_id, bool):
+        return fallback
+    try:
+        row = getter(user_id)
+    except Exception:  # noqa: BLE001 - a broken profile must not hide results
+        return fallback
+    stored = str((row or {}).get("timezone") or "").strip()
+    return stored or fallback
+
+
+def _search_body(
+    services: Any, hits: Any, query: str, user_id: int | None, lang: str, heading: str
+) -> str:
+    """Render an HTML search body in the asker's clock and language.
+
+    Shared by ``/ask`` and the group mention branch so both show the same
+    result format: reader-local dates, group-titled anchors, escaped excerpts.
+    """
+
+    db = getattr(services, "db", None)
+    rendered = _format_hits(
+        hits,
+        getattr(db, "get_group_username", None),
+        tz_name=_reader_timezone(services, user_id),
+        lang=lang,
+        chat_titles=getattr(db, "get_group_title", None),
+    )
+    return f"{heading}\u201c{escape(query)}\u201d:\n\n{rendered}"
+
+
+async def _send_html(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    *,
+    reply_markup: Any = None,
+) -> None:
+    """Send an HTML body, chunked to Telegram's limit.
+
+    ``_reply`` is deliberately not reused: it sends plain text, and the search
+    body is HTML. The keyboard is attached to the last chunk so it stays
+    reachable below a long result list.
+    """
+
+    chunks = chunk_text(text)
+    for position, chunk in enumerate(chunks):
+        last = position == len(chunks) - 1
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=chunk,
+            parse_mode="HTML",
+            reply_markup=reply_markup if last else None,
+        )
 
 
 def _strip_mention(text: str, services: "BotServices") -> str:
@@ -855,10 +1193,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if user_id is not None:
             username = (getattr(getattr(update, "effective_user", None), "username", "") or "")
             await services.call(services.db.upsert_user, user_id, username)
+        # The reply keyboard is a private-chat affordance and can be switched
+        # off with REPLY_KEYBOARD=0; groups never receive one.
+        markup = (
+            main_menu_keyboard()
+            if bool(getattr(services.settings, "reply_keyboard", True))
+            else None
+        )
         await context.bot.send_message(
             chat_id=chat_id,
             text=WELCOME_TEXT,
-            reply_markup=main_menu_keyboard(),
+            reply_markup=markup,
         )
         return
 
@@ -1141,16 +1486,29 @@ async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reply(context, chat_id, reason)
         return
 
-    hits = await services.call(services.search.search, query, chat_id, 10)
-    if not hits:
-        await _reply(context, chat_id, NO_MATCHES)
-        return
-
-    body = (
-        f"Top matches for \u201c{query}\u201d:\n\n"
-        f"{_format_hits(hits, services.db.get_group_username)}"
-    )
-    await _reply(context, chat_id, body)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+        parse_mode="HTML",
+    ) as pending:
+        hits = await services.call(services.search.search, query, chat_id, 10)
+        if not hits:
+            await pending.set(NO_MATCHES)
+            return
+        # The results are HTML (escaped excerpts, anchored links), so the
+        # placeholder is published with the same parse mode it must edit into.
+        await pending.set(
+            _search_body(
+                services,
+                hits,
+                query,
+                _sender_id(update),
+                _thinking_lang(services, update),
+                "Top matches for ",
+            )
+        )
 
 
 def _local_timezone(tz_name: str) -> ZoneInfo | timezone:
@@ -1450,6 +1808,14 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         # A post after the source message is the only observable reply signal
         # outside the explicit button; it closes the user's own follow-ups.
         await note_group_activity(update, context)
+        # A group post is also the strongest presence signal available, so it
+        # is the natural moment to hand over anything urgent that came due.
+        sender_id = _sender_id(update)
+        if sender_id is not None:
+            try:
+                await urgent.deliver_pending(services.db, context.bot, sender_id)
+            except Exception:  # noqa: BLE001 - delivery never blocks ingestion
+                logger.exception("Could not deliver pending urgent messages")
 
     if not is_addressed_to_bot(update, services.settings):
         return
@@ -1477,25 +1843,42 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     period = _digest_period(query)
     digest = getattr(services, "digest", None)
     if period is not None and digest is not None:
-        result = await services.call(digest.digest, [chat_id], period)
-        result = result or {}
-        await _reply(
+        async with thinking(
             context,
             chat_id,
-            _with_uncertainty_note(str(result.get("reply") or ""), result),
+            enabled=_thinking_enabled(services),
+            lang=_thinking_lang(services, update),
+        ) as pending:
+            result = await services.call(digest.digest, [chat_id], period)
+            result = result or {}
+            await pending.set(
+                _with_uncertainty_note(str(result.get("reply") or ""), result)
+            )
+        return
+
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+        parse_mode="HTML",
+    ) as pending:
+        hits = await services.call(services.search.search, query, chat_id, 10)
+        if not hits:
+            await pending.set(NO_MATCHES)
+            return
+        await pending.set(
+            _search_body(
+                services,
+                hits,
+                query,
+                # A group answer belongs to whoever asked, so the sender's
+                # own clock localizes it -- there is no group timezone.
+                _sender_id(update),
+                _thinking_lang(services, update),
+                "Top matches for ",
+            )
         )
-        return
-
-    hits = await services.call(services.search.search, query, chat_id, 10)
-    if not hits:
-        await _reply(context, chat_id, NO_MATCHES)
-        return
-
-    body = (
-        f"Top matches for \u201c{query}\u201d:\n\n"
-        f"{_format_hits(hits, services.db.get_group_username)}"
-    )
-    await _reply(context, chat_id, body)
 
 
 def _digest_query(args: list[str] | None, default: str, tz_name: str) -> str:
@@ -1541,25 +1924,31 @@ async def _send_digest(
     query = _digest_query(context.args, period, tz_name)
 
     digest = getattr(services, "digest", None)
-    if digest is None:  # pragma: no cover - build_services always wires one
-        if period != "today":
-            await _reply(context, chat_id, f"The {period} digest is unavailable.")
-            return
-        result = await services.call(services.summarizer.summarize_today, chat_id)
-    else:
-        result = await services.call(digest.digest, [chat_id], query)
-    result = result or {}
+    if digest is None and period != "today":  # pragma: no cover - wiring guard
+        await _reply(context, chat_id, f"The {period} digest is unavailable.")
+        return
 
-    if digest is not None:
-        text = _with_uncertainty_note(str(result.get("reply") or ""), result)
-    else:  # pragma: no cover - legacy summarizer rendering, see above
-        text = str(result.get("summary") or "")
-        rendered_sources = render_sources(result.get("sources") or [])
-        if rendered_sources:
-            text = f"{text}\n\nSources:\n{rendered_sources}".strip()
-        text = _with_uncertainty_note(text, result)
-
-    await _reply(context, chat_id, text)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+    ) as pending:
+        if digest is None:  # pragma: no cover - build_services wires one
+            result = await services.call(
+                services.summarizer.summarize_today, chat_id
+            )
+            result = result or {}
+            text = str(result.get("summary") or "")
+            rendered_sources = render_sources(result.get("sources") or [])
+            if rendered_sources:
+                text = f"{text}\n\nSources:\n{rendered_sources}".strip()
+            text = _with_uncertainty_note(text, result)
+        else:
+            result = await services.call(digest.digest, [chat_id], query)
+            result = result or {}
+            text = _with_uncertainty_note(str(result.get("reply") or ""), result)
+        await pending.set(text)
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1611,11 +2000,24 @@ async def _run_assistant(
         await _reply(context, chat_id, _menu_hint())
         return
 
-    result = await services.call(assistant.dispatch, user_id, action, text)
-    reply = str((result or {}).get("reply") or "")
-    if not reply:
-        reply = _menu_hint()
-    await _send_assistant_reply(context, chat_id, reply)
+    # Search results carry anchored links and escaped excerpts, so only that
+    # action switches the reply to HTML; every other assistant reply stays
+    # plain text so a stray ``<`` in user text can never break a message.
+    parse_mode = "HTML" if action == PENDING_SEARCH else None
+
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, user_id=user_id),
+        reply_markup=main_menu_keyboard(),
+        parse_mode=parse_mode,
+    ) as pending:
+        result = await services.call(assistant.dispatch, user_id, action, text)
+        reply = str((result or {}).get("reply") or "")
+        if not reply:
+            reply = _menu_hint()
+        await pending.set(reply)
 
 
 async def _ingest_private_message(
@@ -1751,13 +2153,18 @@ async def on_private_message(
     digest = getattr(services, "digest", None)
     if period is not None and digest is not None:
         # The private archive lives under the user's own chat id.
-        result = await services.call(digest.digest, [chat_id], period)
-        result = result or {}
-        await _send_assistant_reply(
+        async with thinking(
             context,
             chat_id,
-            _with_uncertainty_note(str(result.get("reply") or ""), result),
-        )
+            enabled=_thinking_enabled(services),
+            lang=_thinking_lang(services, update),
+            reply_markup=main_menu_keyboard(),
+        ) as live:
+            result = await services.call(digest.digest, [chat_id], period)
+            result = result or {}
+            await live.set(
+                _with_uncertainty_note(str(result.get("reply") or ""), result)
+            )
         return
 
     lowered = text.lower()
@@ -1801,12 +2208,6 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def cmd_urgent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle ``/urgent <task>``: triage the task and escalate if critical."""
-
-    await _assistant_command(update, context, PENDING_URGENT)
-
-
 async def cmd_important(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle ``/important <task>``: store the task without escalation."""
 
@@ -1830,10 +2231,15 @@ async def cmd_recap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if services.assistant is None:  # pragma: no cover - defensive wiring guard
         await _reply(context, chat_id, _menu_hint())
         return
-    result = await services.call(services.assistant.recap, user_id)
-    await _send_assistant_reply(
-        context, chat_id, str((result or {}).get("reply") or _menu_hint())
-    )
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+        reply_markup=main_menu_keyboard(),
+    ) as pending:
+        result = await services.call(services.assistant.recap, user_id)
+        await pending.set(str((result or {}).get("reply") or _menu_hint()))
 
 
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1857,6 +2263,422 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _send_assistant_reply(
         context, chat_id, str((result or {}).get("reply") or _menu_hint())
     )
+
+
+#: Words that turn ``/urgent`` into the recipient's own preference command.
+_URGENT_PREF_ARGS = frozenset({"on", "off", "status"})
+
+#: Accepted aliases for the recipient-side mute commands.
+_URGENT_PREF_ALIASES = {"enable": "on", "mute": "off", "unmute": "on"}
+
+#: Keyboard labels and normalized ``/command`` text resolve to these handlers.
+#: The mapping is by name, not by object, so a monkeypatched handler is used.
+_LABEL_HANDLERS: dict[str, str] = {
+    "ask": "cmd_ask",
+    "urgent": "cmd_urgent",
+    "important": "cmd_important",
+    "search": "cmd_search",
+    "recap": "cmd_recap",
+    "schedule": "cmd_schedule",
+    "mytasks": "cmd_mytasks",
+}
+
+
+async def _run_keyboard_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, command: str
+) -> bool:
+    """Run the handler behind a keyboard label or normalized command.
+
+    Returns ``True`` when the command was handled here. An unknown command —
+    including ``/ask@otherbot …``, which is deliberately *not* rewritten —
+    returns ``False`` so the message continues down the normal private path.
+    """
+
+    body = str(command or "").strip().lstrip("/")
+    word, _, rest = body.partition(" ")
+    handler = globals().get(_LABEL_HANDLERS.get(word.lower(), ""), None)
+    if not callable(handler):
+        return False
+    context.args = rest.split() if rest.strip() else []
+    await handler(update, context)
+    return True
+
+
+def _urgent_action_rows(
+    lang: str, *, offer_call: bool, delivery_id: int = 0
+) -> list[list[InlineKeyboardButton]]:
+    """Return the card rows for a delivery id, call button optional.
+
+    ``URGENT_REQUIRE_VERIFIED`` only decides whether the call button is
+    offered; the call itself always re-checks that the recipient's number is
+    verified, so a visible button can never dial an unverified number.
+    """
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if offer_call:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📞 Call now", callback_data=f"urgent:call:{delivery_id}"
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "⏰ Schedule", callback_data=f"urgent:sched:{delivery_id}"
+            ),
+            InlineKeyboardButton(
+                "✉️ Send as message", callback_data=f"urgent:send:{delivery_id}"
+            ),
+        ]
+    )
+    return rows
+
+
+def _urgent_card(
+    services: "BotServices",
+    delivery_id: int,
+    recipient_id: int,
+    recipient_display: str,
+    body: str,
+    lang: str,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Render the sender-facing card: availability, body and the buttons."""
+
+    availability = urgent.availability_text(
+        services.db, recipient_id, lang=lang
+    )
+    verified = bool(urgent.verified_phone(services.db, recipient_id))
+    offer_call = verified or bool(
+        getattr(services.settings, "urgent_require_verified", True)
+    )
+    lines = [
+        f"⚡ Urgent to {recipient_display}",
+        availability,
+        f"Message: {_excerpt(body, 240)}",
+    ]
+    if not verified and offer_call:
+        lines.append(
+            "📞 Call now will ask them to enable calls first "
+            "(/callme then /verify)."
+        )
+    keyboard = InlineKeyboardMarkup(
+        _urgent_action_rows(lang, offer_call=offer_call, delivery_id=delivery_id)
+    )
+    return "\n".join(lines), keyboard
+
+
+async def cmd_urgent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/urgent``.
+
+    Two shapes share the command:
+
+    * ``/urgent @name <text>`` raises an urgent message to another person and
+      answers with their availability plus the call/schedule/send buttons;
+    * ``/urgent on|off|status`` is the **recipient's** mute switch, so the same
+      command never has to be remembered twice.
+
+    Without an addressee the command keeps its original meaning and triages a
+    task of the caller's own, which is also what the ``⚡ Urgent`` keyboard
+    label produces.
+    """
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+
+    args = [str(item) for item in (context.args or [])]
+    first = args[0].strip().lower() if args else ""
+    if first in _URGENT_PREF_ARGS or first in _URGENT_PREF_ALIASES:
+        if await _refuse_unless_private(update, context, chat_id):
+            return
+        await _urgent_prefs_reply(services, context, chat_id, user_id, first)
+        return
+
+    text = " ".join(args).strip()
+    recipient, body = urgent.parse_urgent(text)
+    if recipient is None:
+        # ``/urgent task <text>`` disambiguates the rare case of a task that
+        # starts with a person's name; everything else stays byte-for-byte the
+        # legacy triage.
+        if text.lower().startswith("task "):
+            context.args = text[len("task ") :].split()
+        await _assistant_command(update, context, PENDING_URGENT)
+        return
+
+    # Availability and mute state belong to the recipient, so the message never
+    # runs in a shared chat where everyone would read them.
+    if await _refuse_unless_private(update, context, chat_id):
+        return
+    await _raise_urgent(services, context, chat_id, user_id, recipient, body, text)
+
+
+async def _raise_urgent(
+    services: "BotServices",
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user_id: int,
+    recipient: str,
+    body: str,
+    text: str,
+) -> None:
+    """Validate and queue one person-to-person urgent message."""
+
+    lang = secretary.effective_language(services.db, user_id, text, services.settings)
+    if not body:
+        await _send_with_keyboard(
+            context,
+            chat_id,
+            _urgent_t(
+                lang,
+                f"What should I tell {recipient}?",
+                f"តើខ្ញុំគួរប្រាប់ {recipient} អ្វី?",
+            ),
+        )
+        return
+
+    resolved = urgent.resolve_recipient(services.db, recipient)
+    if resolved is None:
+        raw = recipient.lstrip("@")
+        await _send_with_keyboard(
+            context,
+            chat_id,
+            _urgent_t(
+                lang,
+                f"I don't know {recipient} yet. Ask them to press /start "
+                "in a private chat with me, then try again — or ✉️ send it "
+                f"as a normal message mentioning @{raw}, which Telegram links.",
+                f"ខ្ញុំមិនទាន់ស្គាល់ {recipient} ទេ។ សូមឱ្យពួកគេចុច /start "
+                "ក្នុងជជែកឯកជនជាមួយខ្ញុំ រួចព្យាយាមម្តងទៀត — ឬ ✉️ ផ្ញើសារធម្មតា "
+                f"ដោយលើកឡើង @{raw} ដែល Telegram នឹងភ្ជាប់។",
+            ),
+        )
+        return
+    if resolved["user_id"] == user_id:
+        await _send_with_keyboard(
+            context,
+            chat_id,
+            _urgent_t(
+                lang,
+                "That is you. Use ⚡ Urgent on the keyboard to save a task "
+                "for yourself.",
+                "នោះជាអ្នក។ ប្រើ ⚡ Urgent លើក្តារចុច ដើម្បីរក្សាទុកកិច្ចការ "
+                "សម្រាប់ខ្លួនអ្នក។",
+            ),
+        )
+        return
+
+    recent = urgent.sends_last_hour(services.db, user_id)
+    if recent >= urgent.URGENT_RATE_PER_HOUR:
+        await _send_with_keyboard(
+            context,
+            chat_id,
+            _urgent_t(
+                lang,
+                f"Urgent limit reached: {urgent.URGENT_RATE_PER_HOUR} per hour. "
+                "Try again later, or send a normal message.",
+                f"ដល់កំណត់សារបន្ទាន់៖ {urgent.URGENT_RATE_PER_HOUR} ក្នុងមួយម៉ោង។ "
+                "សូមព្យាយាមពេលក្រោយ ឬផ្ញើសារធម្មតា។",
+            ),
+        )
+        return
+
+    recipient_username = str(resolved.get("username") or "").lstrip("@")
+    delivery_id = urgent.create_delivery(
+        services.db,
+        user_id,
+        int(resolved["user_id"]),
+        recipient_username,
+        body,
+    )
+    display = f"@{recipient_username}" if recipient_username else recipient
+    card, keyboard = _urgent_card(
+        services, delivery_id, int(resolved["user_id"]), display, body, lang
+    )
+    await _send_with_keyboard(context, chat_id, card, keyboard)
+
+
+async def _urgent_prefs_reply(
+    services: "BotServices",
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user_id: int,
+    choice: str,
+) -> None:
+    """Apply ``/urgent on|off|status`` for the person who sent it."""
+
+    choice = _URGENT_PREF_ALIASES.get(choice, choice)
+    if choice == "status":
+        muted = urgent.is_muted(services.db, user_id)
+        body = (
+            "Urgent calls are muted. /urgent on to turn them back on."
+            if muted
+            else "Urgent calls are on. /urgent off to mute non-critical pings."
+        )
+        await _send_with_keyboard(context, chat_id, body)
+        return
+    muted = urgent.set_muted(services.db, user_id, choice == "off")
+    await _send_with_keyboard(
+        context,
+        chat_id,
+        "Urgent calls muted. Scheduled messages still arrive; send /urgent on "
+        "to allow calls again."
+        if muted
+        else "Urgent calls are on again.",
+    )
+
+
+async def cmd_urgent_prefs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ``/urgent on|off|status`` as the recipient's mute switch."""
+
+    services = _services(context)
+    chat_id = _chat_id_of(update)
+    user_id = _sender_id(update)
+    if chat_id is None or user_id is None:
+        return
+    args = [str(item) for item in (context.args or [])]
+    first = args[0].strip().lower() if args else "status"
+    await _urgent_prefs_reply(services, context, chat_id, user_id, first)
+
+
+async def on_urgent_action(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle the call, schedule, send and snooze buttons on an urgent card."""
+
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    data = str(getattr(query, "data", "") or "")
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "urgent":
+        await query.answer()
+        return
+    action, raw_id = parts[1], parts[2]
+    try:
+        delivery_id = int(raw_id)
+    except ValueError:
+        await query.answer()
+        return
+
+    services = _services(context)
+    actor = getattr(getattr(query, "from_user", None), "id", None)
+    row = urgent.get_delivery(services.db, delivery_id)
+    if row is None:
+        await query.answer("That urgent message is gone.", show_alert=True)
+        return
+
+    sender_id = int(row.get("sender_id") or 0)
+    recipient_id = int(row.get("recipient_id") or 0)
+    lang = secretary.effective_language(
+        services.db, sender_id or None, str(row.get("text") or ""), services.settings
+    )
+
+    if action == "snooze":
+        if actor != recipient_id:
+            await query.answer("Only the recipient can snooze this.", show_alert=True)
+            return
+        urgent.snooze_delivery(services.db, delivery_id)
+        await query.answer("Snoozed for an hour ⏰")
+        return
+
+    if actor != sender_id:
+        await query.answer("This urgent message is not yours.", show_alert=True)
+        return
+
+    if action == "call":
+        await _urgent_call(services, context, query, row, lang)
+        return
+    if action == "sched":
+        urgent.schedule_delivery(services.db, delivery_id)
+        await query.answer("Scheduled — I will deliver it when they are next active.")
+        await _send_with_keyboard(
+            context,
+            int(getattr(getattr(query, "message", None), "chat_id", 0) or row["sender_id"]),
+            "⏰ Scheduled. I will deliver it the next time they are active.",
+        )
+        return
+    if action == "send":
+        sent_ok = await urgent.send_delivery(services.db, context.bot, row)
+        if not sent_ok:
+            await query.answer("Could not send — try again.", show_alert=True)
+            return
+        urgent.set_delivery_state(services.db, delivery_id, "sent")
+        await query.answer("Sent ✉️")
+        await _send_with_keyboard(
+            context,
+            sender_id,
+            "✉️ Sent as a private message flagged ⚡Urgent.",
+        )
+        return
+    await query.answer()
+
+
+async def _urgent_call(
+    services: "BotServices",
+    context: ContextTypes.DEFAULT_TYPE,
+    query: Any,
+    row: dict[str, Any],
+    lang: str,
+) -> None:
+    """Place a guarded call for one urgent card and report the outcome."""
+
+    recipient_id = int(row.get("recipient_id") or 0)
+    sender_id = int(row.get("sender_id") or 0)
+    label = urgent.recipient_label(services.db, sender_id)
+    result = await services.call(
+        urgent.place_urgent_call,
+        services.db,
+        services.calls,
+        services.settings,
+        recipient_id,
+        label,
+        str(row.get("text") or ""),
+    )
+    state = str((result or {}).get("state") or "failed")
+    recipient_name = urgent.recipient_label(services.db, recipient_id)
+
+    if state == "called":
+        urgent.set_delivery_state(services.db, int(row["id"]), "called")
+        phone = urgent.masked_phone((result or {}).get("phone"))
+        await query.answer(f"Calling {recipient_name} 📞")
+        await _send_with_keyboard(
+            context,
+            sender_id,
+            f"📞 Calling {recipient_name}"
+            + (f" ({phone})" if phone else "")
+            + ". They hear your urgent message.",
+        )
+        return
+
+    refusal = urgent.call_refusal(state, recipient_name, services.settings, lang)
+    await query.answer(refusal, show_alert=True)
+    await _send_with_keyboard(context, sender_id, refusal)
+
+
+def _urgent_t(lang: str, en: str, km: str) -> str:
+    """Pick the Khmer or English wording for one urgent reply."""
+
+    return km if lang == "km" else en
+
+
+async def _send_with_keyboard(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    markup: Any = None,
+) -> None:
+    """Send ``text`` in chunks, keeping the reply keyboard unless replaced."""
+
+    for chunk in chunk_text(text):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=chunk,
+            reply_markup=markup if markup is not None else main_menu_keyboard(),
+        )
 
 
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2165,10 +2987,16 @@ async def cmd_explain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # In private chats chat_id is the user's own id, so it is a safe fallback
     # when the update carries no effective_user: never fall back to unscoped.
     owner = (_sender_id(update) or chat_id) if scope_chat is None else None
-    answer = await services.call(
-        services.study.explain_concept, topic, scope_chat, owner_user_id=owner
-    )
-    await _reply(context, chat_id, answer)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+    ) as pending:
+        answer = await services.call(
+            services.study.explain_concept, topic, scope_chat, owner_user_id=owner
+        )
+        await pending.set(answer)
 
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2183,10 +3011,16 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     topic = " ".join(context.args or []).strip()
     scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
     owner = (_sender_id(update) or chat_id) if scope_chat is None else None
-    answer = await services.call(
-        services.study.generate_quiz, topic, scope_chat, owner_user_id=owner
-    )
-    await _reply(context, chat_id, answer)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+    ) as pending:
+        answer = await services.call(
+            services.study.generate_quiz, topic, scope_chat, owner_user_id=owner
+        )
+        await pending.set(answer)
 
 
 async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2201,10 +3035,16 @@ async def cmd_flashcards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     topic = " ".join(context.args or []).strip()
     scope_chat = None if _chat_type(getattr(update, "effective_chat", None)) == "private" else chat_id
     owner = (_sender_id(update) or chat_id) if scope_chat is None else None
-    answer = await services.call(
-        services.study.generate_flashcards, topic, scope_chat, owner_user_id=owner
-    )
-    await _reply(context, chat_id, answer)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+    ) as pending:
+        answer = await services.call(
+            services.study.generate_flashcards, topic, scope_chat, owner_user_id=owner
+        )
+        await pending.set(answer)
 
 
 async def cmd_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2216,8 +3056,14 @@ async def cmd_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     if not await _check_group_access(update, context, services, chat_id):
         return
-    answer = await services.call(services.study.summarize_decisions, chat_id)
-    await _reply(context, chat_id, answer)
+    async with thinking(
+        context,
+        chat_id,
+        enabled=_thinking_enabled(services),
+        lang=_thinking_lang(services, update),
+    ) as pending:
+        answer = await services.call(services.study.summarize_decisions, chat_id)
+        await pending.set(answer)
 
 
 async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2851,6 +3697,28 @@ async def on_secretary_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     settings = services.settings
+    # Deliver any urgent text that came due while this person was away. The
+    # recipient's own activity is the only presence signal Telegram gives us.
+    try:
+        await urgent.deliver_pending(services.db, context.bot, user_id)
+    except Exception:  # noqa: BLE001 - delivery must never block the message
+        logger.exception("Could not deliver pending urgent messages")
+
+    # Telegram's autocomplete sends ``/ask@jumnuybot …``; the mention is noise
+    # once the update is here, so it is stripped before any routing decision.
+    # A mention of a different bot is left alone and never executed as ours.
+    text = urgent.normalize_command_mention(text, _bot_username(services))
+
+    # Reply-keyboard labels arrive as plain text, so a tap means exactly what
+    # the matching command means, including any inline argument. A normalized
+    # ``/ask …`` from Telegram autocomplete is routed the same way; a message
+    # that targets a different bot keeps falling through to the assistant.
+    command = urgent.command_for_label(text)
+    if command is None and text.startswith("/"):
+        command = text
+    if command is not None and await _run_keyboard_command(update, context, command):
+        return
+
     intent = secretary.detect_intent(
         text,
         now=datetime.now(timezone.utc),
@@ -2963,6 +3831,11 @@ def register_handlers(app: Any) -> None:
     app.add_handler(CallbackQueryHandler(on_purge_action, pattern=_PURGE_PATTERN))
     app.add_handler(
         CallbackQueryHandler(on_automation_action, pattern=AUTOMATION_CALLBACK_PATTERN)
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            on_urgent_action, pattern=urgent.URGENT_CALLBACK_PATTERN
+        )
     )
 
     # Event automations inspect group traffic before the normal group handlers.

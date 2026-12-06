@@ -27,15 +27,17 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from html import escape
 from sqlite3 import IntegrityError
 from typing import Any, Iterable
 
+from src import secretary
 from src.call_escalation import CallEscalator, build_call_message
 from src.config import Database, Settings
 from src.deadline_parser import ParsedDeadline, parse_deadline, strip_deadline_phrase
 from src.message_search import MessageSearch, tokenize, visible_chat_ids
 from src.models import Message
-from src.source_references import message_link
+from src.source_references import render_hit
 from src.urgency import UrgencyAnalyzer
 
 __all__ = [
@@ -794,6 +796,11 @@ class PersonalAssistant:
             except Exception:  # noqa: BLE001 - search failures degrade to empty
                 hits = []
 
+        # One assistant instance serves every reader, so the zone and language
+        # are resolved per call and passed down rather than stored on ``self``.
+        tz_name = self._reader_tz(user_id)
+        lang = self._reader_lang(user_id)
+
         lines: list[str] = []
         seen: set[tuple[int, int]] = set()
         for index, hit in enumerate(hits, start=1):
@@ -804,46 +811,103 @@ class PersonalAssistant:
             if key in seen:
                 continue
             seen.add(key)
-            lines.append(self._render_hit(index, message))
+            lines.append(self._render_hit(index, message, tz_name=tz_name, lang=lang))
 
         for message in self._media_matches(clean, limit, chats):
             key = (int(message.chat_id), int(message.message_id))
             if key in seen:
                 continue
             seen.add(key)
-            lines.append(self._render_hit(len(lines) + 1, message))
+            lines.append(
+                self._render_hit(len(lines) + 1, message, tz_name=tz_name, lang=lang)
+            )
 
         if not lines:
-            reply = f"No stored message or file matches \u201c{clean}\u201d."
+            reply = f"No stored message or file matches \u201c{escape(clean)}\u201d."
             return {"ok": True, "hits": hits, "lines": [], "reply": reply}
 
         body = "\n\n".join(lines)
-        reply = f"Matches for \u201c{clean}\u201d:\n\n{body}"
+        reply = f"Matches for \u201c{escape(clean)}\u201d:\n\n{body}"
         return {"ok": True, "hits": hits, "lines": lines, "reply": reply}
 
-    def _render_hit(self, index: int, message: Message, username: str = "") -> str:
-        """Render one search hit as a numbered line with a link.
+    def _render_hit(
+        self,
+        index: int,
+        message: Message,
+        username: str = "",
+        *,
+        tz_name: str = "",
+        lang: str = "en",
+    ) -> str:
+        """Render one search hit as an HTML line in the reader's own clock.
 
         The link is only resolvable for public groups, so the caller may pass
         the group's username; when it is omitted the stored username is looked
-        up from the database before falling back to the ``/c/`` form.
+        up from the database before falling back to the members-only label.
+        ``render_hit`` escapes the excerpt, because replies are sent as HTML.
+
+        Args:
+            index: 1-based rank in the result list.
+            message: Stored message to render.
+            username: Public username of the group, looked up when empty.
+            tz_name: The reader's zone; the deployment default when empty.
+            lang: ``"km"`` renders Khmer date names.
         """
 
-        excerpt = _excerpt(message.text) or "(no text)"
-        entry = f"{index}. {excerpt}{_media_marker(message)}"
-        date = str(message.date or "")
-        if date:
-            entry += f"\n   {date}"
         if not username:
-            try:
-                stored = self.db.get_group_username(message.chat_id)
-            except Exception:  # noqa: BLE001 - links are best effort
-                stored = ""
-            username = stored if isinstance(stored, str) else ""
-        link = message_link(message.chat_id, message.message_id, username)
-        if link:
-            entry += f"\n   {link}"
-        return entry
+            username = self._group_value(self.db.get_group_username, message.chat_id)
+        return render_hit(
+            index,
+            message.chat_id,
+            message.message_id,
+            f"{_excerpt(message.text) or '(no text)'}{_media_marker(message)}",
+            message.date,
+            username=username,
+            title=self._group_value(self.db.get_group_title, message.chat_id),
+            tz_name=tz_name or self._default_tz(),
+            lang=lang,
+        )
+
+    @staticmethod
+    def _group_value(lookup: Any, chat_id: int) -> str:
+        """Return ``lookup(chat_id)`` as text, tolerating a broken database."""
+
+        try:
+            raw = lookup(chat_id)
+        except Exception:  # noqa: BLE001 - a label is never worth an exception
+            return ""
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def _default_tz(self) -> str:
+        """Return the deployment-wide zone used when the reader has none."""
+
+        return str(getattr(self.settings, "default_timezone", "UTC") or "UTC")
+
+    def _reader_tz(self, user_id: int) -> str:
+        """Return the zone search results are rendered in for ``user_id``.
+
+        ``handle_search`` always serves one reader's own private archive, so
+        their stored profile is the right clock; ``default_timezone`` covers a
+        user who never set one.
+        """
+
+        getter = getattr(self.db, "get_user", None)
+        if not callable(getter):
+            return self._default_tz()
+        try:
+            row = getter(user_id)
+        except Exception:  # noqa: BLE001 - fall back to the deployment default
+            return self._default_tz()
+        stored = str((row or {}).get("timezone") or "").strip()
+        return stored or self._default_tz()
+
+    def _reader_lang(self, user_id: int) -> str:
+        """Return ``km`` or ``en`` for the reader's own results."""
+
+        try:
+            return secretary.effective_language(self.db, user_id, "", self.settings)
+        except Exception:  # noqa: BLE001 - English is a safe default
+            return "en"
 
     def _media_matches(
         self, query: str, limit: int, chats: Iterable[int]

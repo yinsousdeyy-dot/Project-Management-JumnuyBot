@@ -24,16 +24,21 @@ chat id is not recoverable without a Bot API lookup.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+from html import escape
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from src.assignment_manager import _resolve_tz
 from src.models import SourceRef
 
 __all__ = [
+    "format_message_date",
     "format_source",
     "message_link",
     "message_link_scoped",
     "parse_link",
+    "render_hit",
     "render_sources",
 ]
 
@@ -246,6 +251,166 @@ def parse_link(link: str) -> tuple[int, int] | None:
         return _parse_public_parts(parts)
     except (TypeError, ValueError):
         return None
+
+
+#: Khmer weekday names, indexed by :meth:`datetime.datetime.weekday`.
+_KH_WEEKDAYS: tuple[str, ...] = (
+    "ថ្ងៃចន្ទ",
+    "ថ្ងៃអង្គារ",
+    "ថ្ងៃពុធ",
+    "ថ្ងៃព្រហស្បតិ៍",
+    "ថ្ងៃសុក្រ",
+    "ថ្ងៃសៅរ៍",
+    "ថ្ងៃអាទិត្យ",
+)
+
+#: Khmer month names, indexed by ``month - 1``.
+_KH_MONTHS: tuple[str, ...] = (
+    "មករា",
+    "កុម្ភៈ",
+    "មីនា",
+    "មេសា",
+    "ឧសភា",
+    "មិថុនា",
+    "កក្កដា",
+    "សីហា",
+    "កញ្ញា",
+    "តុលា",
+    "វិច្ឆិកា",
+    "ធ្នូ",
+)
+
+#: Zones whose ``tzname`` is numeric (``+07``) but whose readers use a name.
+_TZ_LABELS: dict[str, str] = {
+    "Asia/Phnom_Penh": "ICT",
+    "Asia/Bangkok": "ICT",
+    "Asia/Vientiane": "ICT",
+}
+
+
+def _zone_label(zone_name: str, moment: datetime) -> str:
+    """Return the short zone label to print after a localized time.
+
+    ``ZoneInfo`` reports a numeric offset for zones that never changed their
+    clocks (``Asia/Phnom_Penh`` is ``+07``), which reads poorly next to a
+    clock time, so a small table supplies the familiar abbreviation. UTC has
+    no label because it is the reference clock everything else is shown in.
+    """
+
+    name = (zone_name or "").strip()
+    if not name or name.upper() == "UTC":
+        return ""
+    label = _TZ_LABELS.get(name)
+    if label:
+        return label
+    resolved = _resolve_tz(name)
+    if resolved is timezone.utc:
+        return ""
+    return resolved.tzname(moment) or ""
+
+
+def format_message_date(
+    value: Any, tz_name: str = "UTC", lang: str = "en"
+) -> str:
+    """Render a stored message timestamp in the reader's own clock.
+
+    The archive stores every date as UTC ISO-8601, which used to be printed
+    verbatim (``2026-12-07T00:25:58+00:00``). Readers think in local time, so
+    the value is converted and labelled with the zone abbreviation.
+
+    Args:
+        value: ISO-8601 string, epoch number or aware ``datetime``.
+        tz_name: IANA zone of the reader; unknown names fall back to UTC.
+        lang: ``"km"`` renders Khmer weekday/month names, anything else ASCII.
+
+    Returns:
+        ``"Mon 07 Dec 2026, 07:25 (ICT)"`` (the parenthesized label is omitted
+        for UTC). Unparseable input is returned as plain text so a corrupt row
+        never hides the rest of a hit. Digits stay ASCII in every language.
+    """
+
+    moment: datetime | None = None
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            moment = None
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            moment = None
+    if moment is None:
+        return str(value or "")
+
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(_resolve_tz(tz_name))
+    clock = local.strftime("%H:%M")
+    if lang == "km":
+        day = _KH_WEEKDAYS[local.weekday()]
+        month = _KH_MONTHS[local.month - 1]
+        stamp = f"{day} {local.day:02d} {month} {local.year}, {clock}"
+    else:
+        stamp = f"{local.strftime('%a %d %b %Y')}, {clock}"
+    label = _zone_label(tz_name, local)
+    return f"{stamp} ({label})" if label else stamp
+
+
+def render_hit(
+    index: int,
+    chat_id: int | str,
+    message_id: int | str,
+    excerpt: str,
+    date: Any,
+    *,
+    username: str = "",
+    title: str = "",
+    tz_name: str = "UTC",
+    lang: str = "en",
+) -> str:
+    """Render one search hit as an HTML line with a labelled anchor.
+
+    A bare ``https://t.me/c/<id>/<msg>`` link only resolves for people already
+    in the group, and pasting it as text gives the reader nothing to recognise
+    it by. The URL therefore lives in an anchor: public groups show their
+    title, and a private link is honest about being members-only.
+
+    Args:
+        index: 1-based rank shown in front of the excerpt.
+        chat_id: Chat the message belongs to.
+        message_id: Per-chat message identifier.
+        excerpt: Already truncated message text (escaped here).
+        date: Stored timestamp, rendered in ``tz_name``.
+        username: Public username of the group, empty when private.
+        title: Human-readable group title, empty when unknown.
+        tz_name: The reader's IANA zone.
+        lang: ``"en"`` or ``"km"`` for the date and the fallback label.
+
+    Returns:
+        A two-line HTML string, or a one-line string when no link is buildable.
+    """
+
+    stamp = format_message_date(date, tz_name, lang)
+    line = f"{int(index)}. {escape(str(excerpt or '(no text)'))}"
+    if stamp:
+        line += f" \u2014 {escape(stamp)}"
+
+    link = message_link(chat_id, message_id, username)
+    if not link:
+        return line
+    if title:
+        label = title
+    elif username:
+        label = "Open in group"
+    else:
+        label = "Open (members only)"
+    return f'{line}\n   \U0001f517 <a href="{escape(link, quote=True)}">{escape(label)}</a>'
 
 
 def format_source(
